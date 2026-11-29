@@ -1,3 +1,13 @@
+nouveau-utils (2.4.0-1) unstable; urgency=medium
+
+  * Release v2.4.0: Hardware-native PPWR sysfs utilization scaling
+    (gpu_busy_percent / gpu_busy_detail) replacing /proc CPU-tick scanning
+    on nouveau-dkms 3.0.0+.
+  * Add BUSY_LOW_THRESHOLD, BUSY_HIGH_THRESHOLD, and LOAD_2D_STATE to
+    nouveau-dynclockd.conf, plus firefox-esr in legacy fallback.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Sun, 29 Nov 2026 19:54:00 +0200
+
 nouveau-utils (2.3.1-1) unstable; urgency=medium
 
   * Release v2.3.1: Avoid signaling PID 1 (systemd) and systemd-logind during
