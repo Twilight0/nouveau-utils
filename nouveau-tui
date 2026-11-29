@@ -72,32 +72,43 @@ def read_debugfs_file(path):
         pass
     return run_cmd(f"sudo /bin/cat {path} 2>/dev/null", timeout=1)
 
-def save_throttle_temp(temp):
-    conf_path = CONFIG_PATH
+def save_config_keys(updates, conf_path=None):
+    target_path = conf_path or CONFIG_PATH
     lines = []
-    found = False
-    if os.path.exists(conf_path):
+    seen = set()
+    if os.path.exists(target_path):
         try:
-            with open(conf_path, "r") as f:
+            with open(target_path, "r") as f:
                 for line in f:
-                    if line.strip().startswith("THROTTLE_TEMP="):
-                        lines.append(f"THROTTLE_TEMP={temp}\n")
-                        found = True
+                    stripped = line.strip()
+                    matched_key = None
+                    for k in updates:
+                        if stripped.startswith(f"{k}="):
+                            matched_key = k
+                            break
+                    if matched_key is not None:
+                        lines.append(f"{matched_key}={updates[matched_key]}\n")
+                        seen.add(matched_key)
                     else:
                         lines.append(line)
         except Exception:
             pass
-    if not found:
-        lines.append(f"THROTTLE_TEMP={temp}\n")
+    for k, v in updates.items():
+        if k not in seen:
+            lines.append(f"{k}={v}\n")
 
     content = "".join(lines)
     try:
-        with open(conf_path, "w") as f:
+        with open(target_path, "w") as f:
             f.write(content)
     except PermissionError:
-        run_cmd(f"echo '{content}' | sudo tee {conf_path} >/dev/null")
+        run_cmd(f"echo '{content}' | sudo tee {target_path} >/dev/null")
 
     run_cmd("sudo systemctl kill -s HUP nouveau-dynclockd.service 2>/dev/null")
+
+
+def save_throttle_temp(temp):
+    save_config_keys({"THROTTLE_TEMP": str(temp)})
 
 def get_auto_recover_enabled(conf_path=None):
     path = conf_path or RECOVER_CONF_PATH
@@ -243,7 +254,10 @@ def get_telemetry():
     except Exception:
         pass
 
-    # Read configured throttle limit
+    # Read configured throttle & busyness limits
+    busy_high_threshold = 75
+    busy_low_threshold = 5
+    load_2d_state = "07"
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r") as f:
@@ -251,6 +265,14 @@ def get_telemetry():
                     line = line.strip()
                     if line.startswith("THROTTLE_TEMP="):
                         throttle_temp = int(line.split("=", 1)[1].strip())
+                    elif line.startswith("BUSY_HIGH_THRESHOLD="):
+                        busy_high_threshold = int(line.split("=", 1)[1].strip())
+                    elif line.startswith("BUSY_LOW_THRESHOLD="):
+                        busy_low_threshold = int(line.split("=", 1)[1].strip())
+                    elif line.startswith("LOAD_2D_STATE="):
+                        v = line.split("=", 1)[1].strip().lower()
+                        if v in ("07", "0a", "0f"):
+                            load_2d_state = v
         except Exception:
             pass
 
@@ -311,6 +333,9 @@ def get_telemetry():
         "fan": fan_str,
         "pcie": pcie_str,
         "throttle_temp": throttle_temp,
+        "busy_high_threshold": busy_high_threshold,
+        "busy_low_threshold": busy_low_threshold,
+        "load_2d_state": load_2d_state,
         "daemon": daemon_active,
         "auto_recover": get_auto_recover_enabled(),
         "power": power_str,
@@ -592,25 +617,24 @@ class NouveauTUI:
         filled = max(0, min(filled, width))
         return (Style.bar_on * filled) + (Style.bar_off * (width - filled))
 
-    def prompt_throttle_temp(self):
+    def prompt_int_setting(self, prompt_text, min_val, max_val, conf_key, tel_key, unit, err_label):
         curses.echo()
         curses.curs_set(1)
         h, w = self.screen.getmaxyx()
-        prompt = "Enter thermal throttle temperature in °C (50-95): "
         self.safe_addstr(h - 1, 0, " " * (w - 1), curses.A_NORMAL)
-        self.safe_addstr(h - 1, 2, prompt, self.cyan | curses.A_BOLD)
+        self.safe_addstr(h - 1, 2, prompt_text, self.cyan | curses.A_BOLD)
         self.screen.refresh()
         try:
-            inp = self.screen.getstr(h - 1, len(prompt) + 2, 4).decode("utf-8").strip()
+            inp = self.screen.getstr(h - 1, len(prompt_text) + 2, 4).decode("utf-8").strip()
             if inp.isdigit():
                 val = int(inp)
-                if 50 <= val <= 95:
-                    save_throttle_temp(val)
-                    self.telemetry["throttle_temp"] = val
-                    self.status_msg = f"Thermal throttle limit set to {val} °C."
+                if min_val <= val <= max_val:
+                    save_config_keys({conf_key: str(val)})
+                    self.telemetry[tel_key] = val
+                    self.status_msg = f"{err_label} set to {val}{unit}."
                     self.status_color = 1
                 else:
-                    self.status_msg = "Invalid temperature: must be between 50 and 95 °C."
+                    self.status_msg = f"Invalid value: must be between {min_val} and {max_val}{unit}."
                     self.status_color = 3
             else:
                 self.status_msg = "Cancelled: invalid input."
@@ -622,6 +646,18 @@ class NouveauTUI:
         curses.curs_set(0)
         curses.halfdelay(10)
         self.refresh_data()
+
+    def prompt_throttle_temp(self):
+        self.prompt_int_setting(
+            "Enter thermal throttle temperature in °C (50-95): ",
+            50, 95, "THROTTLE_TEMP", "throttle_temp", " °C", "Thermal throttle limit"
+        )
+
+    def prompt_busy_high_threshold(self):
+        self.prompt_int_setting(
+            "Enter hardware GPU busyness 0f threshold % (10-100): ",
+            10, 100, "BUSY_HIGH_THRESHOLD", "busy_high_threshold", "%", "Hardware busy high threshold"
+        )
 
     def display(self):
         lines, cols = self.screen.getmaxyx()
@@ -700,7 +736,12 @@ class NouveauTUI:
             else:
                 d_str = f"Idle Floor: [{idle_floor}] (Anti-Flicker Guard)"
             self.safe_addstr(y + 3, 6, d_str[:cols - 8], self.cyan | curses.A_BOLD if is_gov_focus else curses.A_DIM)
-            y += 5
+            b_hi = self.telemetry.get("busy_high_threshold", 75)
+            b_lo = self.telemetry.get("busy_low_threshold", 5)
+            l_2d = self.telemetry.get("load_2d_state", "07")
+            b_str = f"HW Busy Thresholds: Low {b_lo}% | High {b_hi}% ([b] Set)  •  2D Load State: [{l_2d}] ([l] Cycle)"
+            self.safe_addstr(y + 4, 6, b_str[:cols - 8], self.yellow if is_gov_focus else curses.A_DIM)
+            y += 6
 
             # Divider between Governor and P-States
             self.safe_addstr(y, 4, "Performance States (Selecting coordinates lock while preserving thermal safety):", curses.A_DIM)
@@ -953,6 +994,19 @@ class NouveauTUI:
 
             elif ch == ord('t'):
                 self.prompt_throttle_temp()
+
+            elif ch == ord('b'):
+                self.prompt_busy_high_threshold()
+
+            elif ch == ord('l'):
+                order = ("07", "0a", "0f")
+                cur_2d = self.telemetry.get("load_2d_state", "07")
+                next_2d = order[(order.index(cur_2d) + 1) % len(order)] if cur_2d in order else "07"
+                save_config_keys({"LOAD_2D_STATE": next_2d})
+                self.telemetry["load_2d_state"] = next_2d
+                self.status_msg = f"2D/browser load P-State set to {next_2d}."
+                self.status_color = 1
+                self.refresh_data()
 
             elif ch == ord('w'):
                 new_val = not self.telemetry.get("auto_recover", False)

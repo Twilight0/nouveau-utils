@@ -377,6 +377,22 @@ class TestNouveauCtrlParser(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertIn("Auto-Recover", res.stdout)
 
+    def test_v241_busy_threshold_defaults_and_cli(self):
+        """v2.4.1: BUSY_HIGH_THRESHOLD defaults to 75, UPCLOCK_3D_CONFIRM_POLLS=3, and nouveau-ctrl exposes set_busy_threshold / set_load_2d_state."""
+        dyn = load_script_module("dynclockd_v241", "nouveau-dynclockd.py")
+        self.assertEqual(dyn.DEFAULT_CONFIG["BUSY_HIGH_THRESHOLD"], 75)
+        self.assertEqual(dyn.DEFAULT_CONFIG["UPCLOCK_3D_CONFIRM_POLLS"], 3)
+        self.assertEqual(dyn.DEFAULT_CONFIG["LOAD_2D_STATE"], "07")
+
+        for subcmd in ("--help", "set_busy_threshold --help", "set_load_2d_state --help"):
+            res = subprocess.run(
+                [sys.executable, os.path.join(REPO_ROOT, "nouveau-ctrl")] + subcmd.split(),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,3 +1,11 @@
+nouveau-utils (2.4.1-1) unstable; urgency=medium
+
+  * Release v2.4.1: Add nouveau-ctrl set_busy_threshold / set_load_2d_state
+    and nouveau-tui [b] / [l] hotkeys; raise default BUSY_HIGH_THRESHOLD=75
+    and UPCLOCK_3D_CONFIRM_POLLS=3 to avoid desktop 07<->0f thrashing.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Sun, 29 Nov 2026 20:26:00 +0200
+
 nouveau-utils (2.4.0-1) unstable; urgency=medium
 
   * Release v2.4.0: Hardware-native PPWR sysfs utilization scaling

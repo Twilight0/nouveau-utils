@@ -2,6 +2,17 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.4.1] - 2026-11-29
+
+### Added
+- **CLI & TUI configuration for hardware busyness & 2D load state**:
+  - Added `nouveau-ctrl set_busy_threshold <high> [low]` and `nouveau-ctrl set_load_2d_state <07|0a|0f>`.
+  - Added `[b]` (Busy High %) prompt and `[l]` (2D Load State cycle) hotkeys plus status display in `nouveau-tui`.
+- **Tests**: Added `test_v241_busy_threshold_defaults_and_cli` in `tests/test_nouveau_utils.py`.
+
+### Changed
+- **Smarter default thresholds (`nouveau-dynclockd.py` / `nouveau-dynclockd.conf`)**: Raised default `BUSY_HIGH_THRESHOLD` from `45%` to `75%` and `UPCLOCK_3D_CONFIRM_POLLS` from `2` to `3` to prevent routine 2D desktop/browser spikes from triggering unnecessary `07 <-> 0f` memory reclocks.
+
 ## [2.4.0] - 2026-11-29
 
 ### Added

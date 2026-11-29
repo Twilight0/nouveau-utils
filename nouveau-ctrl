@@ -586,52 +586,97 @@ def cmd_set(args):
     print(f"[✓] Successfully locked GPU to P-State: {target} (Thermal runaway protection active).")
     cmd_status(args)
 
+def update_conf_keys(updates, conf_path=None):
+    """Updates key=value entries in nouveau-dynclockd.conf, preserving existing comments."""
+    target_path = conf_path or CONFIG_PATH
+    lines = []
+    seen = set()
+    if os.path.exists(target_path):
+        try:
+            with open(target_path, "r") as f:
+                for line in f:
+                    stripped = line.strip()
+                    matched_key = None
+                    for k in updates:
+                        if stripped.startswith(f"{k}="):
+                            matched_key = k
+                            break
+                    if matched_key is not None:
+                        lines.append(f"{matched_key}={updates[matched_key]}\n")
+                        seen.add(matched_key)
+                    else:
+                        lines.append(line)
+        except Exception:
+            pass
+    for k, v in updates.items():
+        if k not in seen:
+            lines.append(f"{k}={v}\n")
+
+    content = "".join(lines)
+    written = False
+    try:
+        with open(target_path, "w") as f:
+            f.write(content)
+        written = True
+    except PermissionError:
+        try:
+            res = subprocess.run(["sudo", "tee", target_path], input=content, text=True, capture_output=True, timeout=5)
+            written = (res.returncode == 0)
+        except Exception:
+            pass
+
+    if not written:
+        print(f"[!] Failed to write to {target_path}. Check permissions or run with sudo.", file=sys.stderr)
+        sys.exit(1)
+    return target_path
+
+
+def notify_daemon_reload():
+    if get_daemon_status() == "active":
+        subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "HUP", "nouveau-dynclockd.service"], capture_output=True)
+        print("[✓] Daemon configuration updated (auto-reloading).")
+
+
 def cmd_set_throttle_temp(args):
     temp = args.temp
     if temp < 50 or temp > 95:
         print(f"[!] Error: Temperature must be between 50 and 95 °C (got {temp}).", file=sys.stderr)
         sys.exit(1)
 
-    conf_path = CONFIG_PATH
-    lines = []
-    found = False
-    if os.path.exists(conf_path):
-        try:
-            with open(conf_path, "r") as f:
-                for line in f:
-                    if line.strip().startswith("THROTTLE_TEMP="):
-                        lines.append(f"THROTTLE_TEMP={temp}\n")
-                        found = True
-                    else:
-                        lines.append(line)
-        except Exception:
-            pass
-    if not found:
-        lines.append(f"THROTTLE_TEMP={temp}\n")
-
-    content = "".join(lines)
-    written = False
-    try:
-        with open(conf_path, "w") as f:
-            f.write(content)
-        written = True
-    except PermissionError:
-        try:
-            res = subprocess.run(["sudo", "tee", conf_path], input=content, text=True, capture_output=True, timeout=5)
-            written = (res.returncode == 0)
-        except Exception:
-            pass
-
-    if not written:
-        print(f"[!] Failed to write to {conf_path}. Check permissions or run with sudo.", file=sys.stderr)
-        sys.exit(1)
-
+    conf_path = update_conf_keys({"THROTTLE_TEMP": str(temp)})
     print(f"[✓] Thermal throttle threshold successfully set to {temp} °C in {conf_path}")
+    notify_daemon_reload()
 
-    # Notify daemon if running (daemon auto-reloads on file mtime within 1s as well)
-    if get_daemon_status() == "active":
-        subprocess.run(["sudo", "-n", "systemctl", "kill", "-s", "HUP", "nouveau-dynclockd.service"], capture_output=True)
-        print("[✓] Daemon configuration updated (auto-reloading).")
+
+def cmd_set_busy_threshold(args):
+    high = args.high
+    low = args.low
+    if high < 1 or high > 100:
+        print(f"[!] Error: BUSY_HIGH_THRESHOLD must be between 1 and 100% (got {high}).", file=sys.stderr)
+        sys.exit(1)
+    updates = {"BUSY_HIGH_THRESHOLD": str(high)}
+    if low is not None:
+        if low < 0 or low >= high:
+            print(f"[!] Error: BUSY_LOW_THRESHOLD must be between 0 and {high - 1}% (got {low}).", file=sys.stderr)
+            sys.exit(1)
+        updates["BUSY_LOW_THRESHOLD"] = str(low)
+
+    conf_path = update_conf_keys(updates)
+    if low is not None:
+        print(f"[✓] Hardware busy thresholds set to low={low}%, high={high}% in {conf_path}")
+    else:
+        print(f"[✓] Hardware busy high threshold set to {high}% in {conf_path}")
+    notify_daemon_reload()
+
+
+def cmd_set_load_2d_state(args):
+    state = args.state.lower()
+    if state not in ("07", "0a", "0f"):
+        print(f"[!] Error: LOAD_2D_STATE must be one of 07, 0a, or 0f (got {args.state}).", file=sys.stderr)
+        sys.exit(1)
+    conf_path = update_conf_keys({"LOAD_2D_STATE": state})
+    print(f"[✓] 2D/browser load P-State set to {state} in {conf_path}")
+    notify_daemon_reload()
 
 def cmd_daemon(args):
     action = args.action
@@ -698,7 +743,7 @@ def cmd_help(args, parsers):
         if args.topic in parsers:
             parsers[args.topic].print_help()
             return
-        print(f"Unknown help topic '{args.topic}'. Available commands: status, set, set_throttle_temp, daemon, recover, watch, help", file=sys.stderr)
+        print(f"Unknown help topic '{args.topic}'. Available commands: status, set, set_throttle_temp, set_busy_threshold, set_load_2d_state, daemon, recover, watch, help", file=sys.stderr)
         return
     parsers["_root"].print_help()
 
@@ -709,21 +754,25 @@ def main():
         description="""🎮 Nouveau Fermi GPU Performance & Reclocking Management Utility
 
 Commands:
-  status                     Show live GPU clocks, P-States, temperature, fan, and active 3D clients
-  set <03|07|0f|10|auto>     Lock performance state or return to dynamic governor
-  set_throttle_temp <temp>   Configure dynamic governor thermal throttle threshold in °C (default: 80)
-  daemon [action]            Manage the background governor (start|stop|status|restart|reload)
-  recover [action]           Dev-only automatic wedged-GPU recovery (status|enable|disable|now; default: off)
-  watch [-i SECONDS]         Live monitoring dashboard (top-like view)
-  help [command]             Show this help message or details for a command
+  status                         Show live GPU clocks, P-States, temperature, fan, and active 3D clients
+  set <03|07|0f|10|auto>         Lock performance state or return to dynamic governor
+  set_throttle_temp <temp>       Configure dynamic governor thermal throttle threshold in °C (default: 80)
+  set_busy_threshold <hi> [lo]   Configure hardware PPWR GPU busyness % thresholds (default: 75 / 5)
+  set_load_2d_state <07|0a|0f>   Configure P-State used for 2D/browser load (default: 07)
+  daemon [action]                Manage the background governor (start|stop|status|restart|reload)
+  recover [action]               Dev-only automatic wedged-GPU recovery (status|enable|disable|now; default: off)
+  watch [-i SECONDS]             Live monitoring dashboard (top-like view)
+  help [command]                 Show this help message or details for a command
 
 Examples:
   nouveau-ctrl status
-  nouveau-ctrl set 0f              # Lock to full 3D performance (590 MHz / 900 MHz)
-  nouveau-ctrl set auto            # Return to dynamic frequency governor
-  nouveau-ctrl set_throttle_temp 80 # Cap to state 07 at 80 °C
-  nouveau-ctrl recover enable      # Opt in to auto-reload on WEDGED=rebind (dev environments)
-  nouveau-ctrl watch -i 0.5        # Fast refresh live monitor
+  nouveau-ctrl set 0f                   # Lock to full 3D performance (590 MHz / 900 MHz)
+  nouveau-ctrl set auto                 # Return to dynamic frequency governor
+  nouveau-ctrl set_throttle_temp 80     # Cap to state 07 at 80 °C
+  nouveau-ctrl set_busy_threshold 75 5  # Scale to 0f at >=75% GR, 2D floor at >=5%
+  nouveau-ctrl set_load_2d_state 0f     # Use 0f for 2D/browser load (e.g. 4K displays)
+  nouveau-ctrl recover enable           # Opt in to auto-reload on WEDGED=rebind (dev environments)
+  nouveau-ctrl watch -i 0.5             # Fast refresh live monitor
 """
     )
     sub = p.add_subparsers(dest="cmd", help="Command to run")
@@ -739,6 +788,15 @@ Examples:
     s_temp.add_argument("temp", type=int, help="Target throttle temperature in °C (e.g. 80)")
     s_temp.set_defaults(func=cmd_set_throttle_temp)
 
+    s_busy = sub.add_parser("set_busy_threshold", aliases=["set-busy-threshold"], help="Set hardware GPU busyness %% thresholds (high, optional low)")
+    s_busy.add_argument("high", type=int, help="High busy threshold %% for 0f scale-up (1-100, default: 75)")
+    s_busy.add_argument("low", nargs="?", type=int, default=None, help="Optional low busy threshold %% for 2D scale-up (0..high-1, default: 5)")
+    s_busy.set_defaults(func=cmd_set_busy_threshold)
+
+    s_2d = sub.add_parser("set_load_2d_state", aliases=["set-load-2d-state"], help="Set P-State for 2D/browser load (07, 0a, 0f)")
+    s_2d.add_argument("state", help="Target P-State for 2D/browser load: 07, 0a, or 0f")
+    s_2d.set_defaults(func=cmd_set_load_2d_state)
+
     s3 = sub.add_parser("daemon", help="Manage background governor (nouveau-dynclockd)")
     s3.add_argument("action", nargs="?", default="status", help="start | stop | status | restart | enable | disable | reload")
     s3.set_defaults(func=cmd_daemon)
@@ -751,7 +809,7 @@ Examples:
     s4.add_argument("-i", "--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     s4.set_defaults(func=cmd_watch)
 
-    parsers = {"_root": p, "status": s, "set": s2, "set_throttle_temp": s_temp, "daemon": s3, "recover": s_rec, "watch": s4}
+    parsers = {"_root": p, "status": s, "set": s2, "set_throttle_temp": s_temp, "set_busy_threshold": s_busy, "set_load_2d_state": s_2d, "daemon": s3, "recover": s_rec, "watch": s4}
 
     s5 = sub.add_parser("help", help="Display help information")
     s5.add_argument("topic", nargs="?", help="Specific command to get help for")
