@@ -1,6 +1,6 @@
 pkgbase = nouveau-utils
 	pkgdesc = Userspace dynamic frequency governor, CLI management tool, and interactive TUI for Nouveau
-	pkgver = 2.3.1
+	pkgver = 2.4.0
 	pkgrel = 1
 	url = https://github.com/Twilight0/nouveau-utils
 	arch = any

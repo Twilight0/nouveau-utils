@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.3.1)
+nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.4.0)
 Efficient, event-driven detection using kernel DRM client tracking, hardware interrupt rates,
 120 Hz display-aware idle floor clamping, per-application profiles, and PowerMizer hold-down hysteresis.
 
@@ -113,10 +113,10 @@ KNOWN_3D_APPS = {
     "ollama_llama_se",
 }
 
-# Processes to monitor for active CPU/GPU rendering load (WebGL, Canvas, video decoding -> State 07)
+# Legacy fallback only (used on kernels without /sys/class/drm/card*/device/gpu_busy_percent)
 MONITORED_APPS = {
     "cinnamon", "Xorg", "Xwayland", "qtile", "gnome-shell", "kwin_wayland", "mutter",
-    "vivaldi", "vivaldi-bin", "firefox", "firefox-bin", "chromium", "chrome",
+    "vivaldi", "vivaldi-bin", "firefox", "firefox-bin", "firefox-esr", "chromium", "chrome",
     "brave", "brave-bin", "code", "electron", "mpv", "vlc", "kodi", "kodi.bin",
     "pycharm", "java", "xdg-desktop-por",
 }
@@ -128,6 +128,9 @@ DEFAULT_CONFIG = {
     "LOAD_TICK_THRESHOLD": 40,
     "CLIENT_3D_TICK_THRESHOLD": 20,
     "UPCLOCK_3D_CONFIRM_POLLS": 2,
+    "BUSY_LOW_THRESHOLD": 5,
+    "BUSY_HIGH_THRESHOLD": 45,
+    "LOAD_2D_STATE": "07",
     "HOLD_0F_SECONDS": 8,
     "HOLD_07_SECONDS": 5,
     "IDLE_STATE": "03",
@@ -230,6 +233,8 @@ def load_config():
                             "HOLD_0F_SECONDS",
                             "HOLD_07_SECONDS",
                             "INTERRUPT_THRESHOLD",
+                            "BUSY_LOW_THRESHOLD",
+                            "BUSY_HIGH_THRESHOLD",
                         ):
                             try:
                                 new_cfg[k] = int(v)
@@ -242,6 +247,9 @@ def load_config():
                                 pass
                         elif k == "IDLE_STATE":
                             if v in ("03", "07", "08"):
+                                new_cfg[k] = v
+                        elif k == "LOAD_2D_STATE":
+                            if v in ("07", "0a", "0f"):
                                 new_cfg[k] = v
                         elif k in ("BATTERY_CAP", "DISPLAY_120HZ_FLOOR", "ALLOW_OC_10"):
                             new_cfg[k] = v.lower() not in ("0", "false", "no", "off")
@@ -577,6 +585,53 @@ def get_effective_idle_state(display_info=None):
     return configured_idle
 
 
+sysfs_telemetry_dir = None
+
+
+def find_sysfs_telemetry_dir():
+    """Finds /sys/class/drm/card*/device containing gpu_busy_percent."""
+    global sysfs_telemetry_dir
+    if sysfs_telemetry_dir and os.path.exists(os.path.join(sysfs_telemetry_dir, "gpu_busy_percent")):
+        return sysfs_telemetry_dir
+    for p in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent")):
+        d = os.path.dirname(p)
+        sysfs_telemetry_dir = d
+        return d
+    return None
+
+
+def read_hw_gpu_busy():
+    """
+    Reads hardware PPWR engine busyness percentages from sysfs (< 0.05 ms).
+    Returns (peak_pct, detail_dict) or (None, None) if kernel lacks sysfs counters.
+    """
+    d = find_sysfs_telemetry_dir()
+    if not d:
+        return None, None
+    detail = {}
+    peak = None
+    detail_path = os.path.join(d, "gpu_busy_detail")
+    if os.path.exists(detail_path):
+        try:
+            with open(detail_path, "r") as f:
+                for tok in f.read().strip().split():
+                    if ":" in tok:
+                        k, v = tok.split(":", 1)
+                        detail[k] = int(v)
+            if detail:
+                peak = max(detail.values())
+        except Exception:
+            detail = {}
+            peak = None
+    if peak is None:
+        try:
+            with open(os.path.join(d, "gpu_busy_percent"), "r") as f:
+                peak = int(f.read().strip())
+        except Exception:
+            return None, None
+    return peak, detail
+
+
 def get_gpu_interrupt_rate(now):
     """
     Computes GPU hardware interrupts per second from /proc/interrupts for 'nvkm'.
@@ -905,7 +960,7 @@ def main():
     init_idle = get_effective_idle_state((disp_clk, disp_ref, disp_active))
 
     print("================================================================================")
-    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.3.1)")
+    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.4.0)")
     print(f" • Configured Idle:    {config['IDLE_STATE']}")
     print(f" • Effective Floor:    {init_idle} (Display: {disp_clk/1000:.1f} MHz dot clk, {disp_ref} Hz)")
     print(f" • 120 Hz Floor Guard: {'Enabled (clamps to 07)' if config['DISPLAY_120HZ_FLOOR'] else 'Disabled'}")
@@ -946,8 +1001,9 @@ def main():
         disp_info = get_active_display_info()
         effective_idle = get_effective_idle_state(disp_info)
 
-        # Track hardware interrupt rate
+        # Track hardware interrupt rate and PPWR hardware busyness (if kernel exposes sysfs)
         irq_rate = get_gpu_interrupt_rate(now)
+        hw_peak, hw_detail = read_hw_gpu_busy()
 
         # 1. Thermal protection check
         gpu_temp = get_gpu_temp()
@@ -996,13 +1052,24 @@ def main():
                 "power_source": power,
                 "battery_throttled": str(battery_throttled).lower(),
                 "interrupts_per_sec": f"{irq_rate:.1f}",
+                "gpu_busy_percent": hw_peak if hw_peak is not None else "N/A",
+                "gpu_busy_detail": hw_detail if hw_detail else {},
             }
             publish_runtime_telemetry(status_dict)
             sleep_interruptible(config["POLL_INTERVAL"], mode_mtime)
             continue
 
-        # 4. Check for dedicated 3D apps (games, emulators, benchmarks)
+        # 4. Check for dedicated 3D apps or high hardware GPU utilization
         raw_3d, client_desc, client_target_state = detect_dedicated_3d_client(irq_rate, power)
+        if not raw_3d and hw_peak is not None:
+            gr_pct = hw_detail.get("gr", hw_peak)
+            fb_pct = hw_detail.get("fb", 0)
+            high_thresh = config.get("BUSY_HIGH_THRESHOLD", 45)
+            if gr_pct >= high_thresh or fb_pct >= max(50, high_thresh):
+                raw_3d = True
+                client_desc = f"HW GPU Load (gr:{gr_pct}% fb:{fb_pct}%)"
+                client_target_state = "10" if (config.get("ALLOW_OC_10", False) and power == "AC") else "0f"
+
         if raw_3d:
             confirm_3d_polls += 1
             last_3d_client = client_desc
@@ -1010,7 +1077,7 @@ def main():
         else:
             confirm_3d_polls = 0
 
-        # Known 3D apps and profile matches scale on first poll; unknown active DRM clients require confirmation
+        # Known 3D apps and profile matches scale on first poll; unknown active DRM clients / HW load require confirmation
         is_immediate = client_desc and (
             client_desc.split("[")[0] in KNOWN_3D_APPS
             or client_desc.split("[")[0] in app_profiles
@@ -1023,12 +1090,20 @@ def main():
             last_3d_time = now
             last_activity_time = now
 
-        # 5. Check for active WebGL / 3D Canvas / video load in browsers or compositors
-        current_ticks = get_monitored_app_ticks()
-        tick_delta = max(0, current_ticks - prev_app_ticks)
-        prev_app_ticks = current_ticks
+        # 5. Check for 2D/compositor/video/browser load (hardware PPWR counters if available, else /proc fallback)
+        if hw_peak is not None:
+            browser_active = (hw_peak >= config.get("BUSY_LOW_THRESHOLD", 5)) or (irq_rate >= 100)
+            load_2d_reason = (
+                f"HW GPU load ({hw_peak}%, gr:{hw_detail.get('gr', 0)}% fb:{hw_detail.get('fb', 0)}%)"
+                if hw_detail else f"HW GPU load ({hw_peak}%)"
+            )
+        else:
+            current_ticks = get_monitored_app_ticks()
+            tick_delta = max(0, current_ticks - prev_app_ticks)
+            prev_app_ticks = current_ticks
+            browser_active = (tick_delta > config["LOAD_TICK_THRESHOLD"])
+            load_2d_reason = f"2D/browser load ({tick_delta} ticks)"
 
-        browser_active = (tick_delta > config["LOAD_TICK_THRESHOLD"])
         if browser_active:
             last_activity_time = now
 
@@ -1036,6 +1111,9 @@ def main():
         capped = thermal_throttled or battery_throttled
         hold_0f_sec = max(1, config.get("HOLD_0F_SECONDS", 8))
         hold_07_sec = max(1, config.get("HOLD_07_SECONDS", 5))
+        load_2d_state = config.get("LOAD_2D_STATE", "07")
+        if capped and load_2d_state in ("0a", "0f"):
+            load_2d_state = "07"
         reason = None
 
         if dedicated_3d or (last_3d_time > 0 and (now - last_3d_time) < hold_0f_sec):
@@ -1046,9 +1124,9 @@ def main():
                 target_state = desired_3d_state
                 reason = f"3D client: {last_3d_client}" if dedicated_3d else f"{desired_3d_state} hold-down"
         elif browser_active or (last_activity_time > 0 and (now - last_activity_time) < hold_07_sec):
-            # Desktop/browser/video load or stepping down from 0f: hold at 07 (zero memory reclock!)
-            target_state = "07"
-            reason = f"2D/browser load ({tick_delta} ticks)" if browser_active else "07 hold-down"
+            # Desktop/browser/video load or stepping down from 0f: hold at configured 2D load state (default 07)
+            target_state = load_2d_state
+            reason = load_2d_reason if browser_active else f"{load_2d_state} hold-down"
         else:
             target_state = effective_idle
             reason = f"idle ({'120Hz floor' if effective_idle == '07' else 'standard'})"
@@ -1072,6 +1150,8 @@ def main():
             "power_source": power,
             "battery_throttled": str(battery_throttled).lower(),
             "interrupts_per_sec": f"{irq_rate:.1f}",
+            "gpu_busy_percent": hw_peak if hw_peak is not None else "N/A",
+            "gpu_busy_detail": hw_detail if hw_detail else {},
         }
         publish_runtime_telemetry(status_dict)
 

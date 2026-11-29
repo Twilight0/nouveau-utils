@@ -2,6 +2,16 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.4.0] - 2026-11-29
+
+### Added
+- **Hardware-native `PPWR` sysfs utilization scaling (`nouveau-dynclockd.py`)**: Read `/sys/class/drm/card*/device/gpu_busy_detail` (`gr`, `fb`, `vdec`, `ce`) and `gpu_busy_percent` exposed by `nouveau-dkms` 3.0.0+ (`0x10a504..0x10a54c`), replacing `/proc` CPU-tick scanning (`get_monitored_app_ticks()`) on supported kernels.
+- **Configurable 2D/browser load state & hardware thresholds (`nouveau-dynclockd.conf`)**: Added `BUSY_LOW_THRESHOLD` (default `5%`), `BUSY_HIGH_THRESHOLD` (default `45%` GR / `50%` FB for automatic scale-up to `0f`), and `LOAD_2D_STATE` (`07`, `0a`, or `0f`, default `07`) for high-resolution 2D/browser workloads (resolves #2).
+- **Telemetry snapshot fields**: Publish `gpu_busy_percent` and `gpu_busy_detail` in `/run/nouveau/status`.
+
+### Changed
+- **Legacy `/proc` fallback**: Automatically fall back to `get_monitored_app_ticks()` on kernels without `gpu_busy_percent` sysfs support; added `firefox-esr` to `MONITORED_APPS` for legacy kernels (PR #1).
+
 ## [2.3.1] - 2026-11-27
 
 ### Fixed
