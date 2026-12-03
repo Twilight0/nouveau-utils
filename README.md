@@ -30,7 +30,7 @@ Designed to accompany the [`nouveau-dkms`](https://github.com/Twilight0/nouveau-
 ### Arch Linux / CachyOS / Manjaro
 ```bash
 # Using prebuilt package
-sudo pacman -U nouveau-utils-2.3.1-1-any.pkg.tar.zst
+sudo pacman -U nouveau-utils-2.5.0-1-any.pkg.tar.zst
 
 # Or from AUR
 yay -S nouveau-utils
@@ -41,13 +41,13 @@ makepkg -sric
 
 ### Debian / Ubuntu / Pop!_OS / Linux Mint
 ```bash
-sudo dpkg -i nouveau-utils_2.3.1-1_all.deb
+sudo dpkg -i nouveau-utils_2.5.0-1_all.deb
 sudo apt-get install -f
 ```
 
 ### Fedora / RHEL / openSUSE
 ```bash
-sudo dnf install nouveau-utils-2.3.1-1.noarch.rpm
+sudo dnf install nouveau-utils-2.5.0-1.noarch.rpm
 ```
 
 ### Manual Installation
@@ -63,8 +63,15 @@ sudo systemctl enable --now nouveau-dynclockd
 
 ### CLI (`nouveau-ctrl`)
 ```bash
-# Display live GPU telemetry (P-state, clocks, VRAM, thermals)
+# Display live GPU telemetry (P-state, clocks, VRAM, per-client fdinfo, P_est, thermals)
 nouveau-ctrl status
+
+# Live monitor with rolling ASCII sparklines
+nouveau-ctrl watch -i 1
+
+# Configure hardware busyness thresholds & 2D load state
+nouveau-ctrl set_busy_threshold 75 5
+nouveau-ctrl set_load_2d_state 07
 
 # Show available P-states and hardware frequencies
 nouveau-ctrl pstates
@@ -90,6 +97,7 @@ nouveau-tui
   - `Space` / `Enter`: Lock selected P-state or toggle dynamic governor.
   - `a`: Return to automatic governor mode.
   - `t` / `-` / `+`: Adjust thermal throttle threshold (50–95 °C).
+  - `b` / `l`: Adjust hardware busyness threshold (`BUSY_HIGH_THRESHOLD`) / cycle `LOAD_2D_STATE` (`07`/`0a`/`0f`).
   - `w`: Toggle dev-only automatic wedged-GPU recovery (`AUTO_RECOVER`).
   - `R`: Force reload daemon configuration (`SIGHUP`).
   - `q` / `Esc`: Exit dashboard.

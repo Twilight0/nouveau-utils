@@ -7,6 +7,7 @@ Designed with a clean, focused 3-tab layout matching pulsemixer / qpowerconfig:
  - Tab 3: Telemetry (Real-time clocks, temperature, voltage, fan speed, PCIe link & hardware sensors)
 """
 
+from collections import deque
 import curses
 import glob
 import os
@@ -33,6 +34,35 @@ PSTATE_DESCRIPTIONS = {
     "0f": "P0  Full 3D Performance",
     "10": "OC  Boost / Overclock",
 }
+PSTATE_WATTS = {
+    "03": 4.2,
+    "07": 8.5,
+    "0a": 19.5,
+    "0f": 38.0,
+    "10": 46.5,
+}
+SPARK_CHARS = " ▂▃▄▅▆▇█"
+
+
+def render_sparkline(samples, min_val=0.0, max_val=100.0, width=20):
+    vals = list(samples)[-width:]
+    if not vals:
+        return ""
+    span = max_val - min_val
+    if span <= 0:
+        span = 1.0
+    out = []
+    for v in vals:
+        norm = (v - min_val) / span
+        idx = max(0, min(7, int(round(norm * 7))))
+        out.append(SPARK_CHARS[idx])
+    return "".join(out)
+
+
+def estimate_power_watts(active_id):
+    if not active_id:
+        return None
+    return PSTATE_WATTS.get(str(active_id).lower())
 
 def run_cmd(cmd, timeout=3):
     try:
@@ -283,6 +313,7 @@ def get_telemetry():
     disp_ref_hz = None
     idle_floor = "07"
     irqs_per_sec = None
+    gpu_busy_pct = None
 
     if os.path.exists(MODE_PATH):
         try:
@@ -313,6 +344,11 @@ def get_telemetry():
                                 irqs_per_sec = float(v)
                             except ValueError:
                                 pass
+                        elif k == "gpu_busy_percent":
+                            try:
+                                gpu_busy_pct = float(v)
+                            except ValueError:
+                                pass
         except Exception:
             pass
 
@@ -324,7 +360,12 @@ def get_telemetry():
         vram_str = f"? / {vram['total_mib']:.0f} MiB"
     else:
         vram_str = "N/A"
-    power_str = {"AC": "AC (unlimited)", "BAT": "Battery DC (cap 07)"}.get(power, "Unknown")
+    power_str = {
+        "AC": "AC (07+ unlocked, PCIe Gen2)",
+        "BAT": "Battery DC (capped 07, PCIe Gen1)",
+    }.get(power, "Unknown")
+    if power == "BAT" and "Gen1" in pcie_str:
+        pcie_str += " [Bat 07 cap]"
 
     return {
         "temp": temp_str,
@@ -346,7 +387,71 @@ def get_telemetry():
         "disp_ref_hz": disp_ref_hz,
         "idle_floor": idle_floor,
         "irqs_per_sec": irqs_per_sec,
+        "gpu_busy_percent": gpu_busy_pct,
     }
+
+
+def parse_drm_size_mib(val_str):
+    if not val_str:
+        return None
+    parts = val_str.strip().split()
+    try:
+        num = float(parts[0])
+    except (ValueError, IndexError):
+        return None
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    if unit == "kib":
+        return num / 1024.0
+    if unit == "mib":
+        return num
+    if unit == "gib":
+        return num * 1024.0
+    return num / (1024.0 * 1024.0)
+
+
+def get_pid_drm_fdinfo(pid, proc_root="/proc"):
+    fdinfo_dir = os.path.join(proc_root, str(pid), "fdinfo")
+    if not os.path.isdir(fdinfo_dir):
+        return None
+    clients_by_id = {}
+    try:
+        entries = os.listdir(fdinfo_dir)
+    except OSError:
+        return None
+    for fd_name in entries:
+        fpath = os.path.join(fdinfo_dir, fd_name)
+        try:
+            with open(fpath, "r") as f:
+                content = f.read()
+        except OSError:
+            continue
+        if "drm-driver:" not in content:
+            continue
+        kv = {}
+        for line in content.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                kv[k.strip()] = v.strip()
+        if kv.get("drm-driver") != "nouveau":
+            continue
+        if "drm-total-vram" not in kv and "drm-total-gtt" not in kv:
+            continue
+        cid = kv.get("drm-client-id") or f"fd:{fd_name}"
+        if cid in clients_by_id:
+            continue
+        clients_by_id[cid] = {
+            "vram_mib": parse_drm_size_mib(kv.get("drm-total-vram")) or 0.0,
+            "resident_vram_mib": parse_drm_size_mib(kv.get("drm-resident-vram")) or 0.0,
+            "gtt_mib": parse_drm_size_mib(kv.get("drm-total-gtt")) or 0.0,
+        }
+    if not clients_by_id:
+        return None
+    return {
+        "vram_mib": sum(c["vram_mib"] for c in clients_by_id.values()),
+        "resident_vram_mib": sum(c["resident_vram_mib"] for c in clients_by_id.values()),
+        "gtt_mib": sum(c["gtt_mib"] for c in clients_by_id.values()),
+    }
+
 
 def get_clients():
     clients = []
@@ -359,7 +464,7 @@ def get_clients():
                 cmd_name = parts[0]
                 pid = parts[1]
                 if cmd_name not in ("systemd-logind", "<unset>"):
-                    clients.append({"cmd": cmd_name, "pid": pid})
+                    clients.append({"cmd": cmd_name, "pid": pid, "fdinfo": get_pid_drm_fdinfo(pid)})
     return clients
 
 def get_power_source():
@@ -495,6 +600,10 @@ class NouveauTUI:
         self.active_pstate = "07"
         self.telemetry = {}
         self.clients = []
+        self.temp_history = deque(maxlen=16)
+        self.clock_history = deque(maxlen=16)
+        self.watt_history = deque(maxlen=16)
+        self.busy_history = deque(maxlen=16)
 
         self.init_curses()
         self.init_colors()
@@ -537,6 +646,18 @@ class NouveauTUI:
         self.pstates, self.active_pstate = get_pstates()
         self.telemetry = get_telemetry()
         self.clients = get_clients()
+        temp_val = self.telemetry.get("temp_val")
+        if temp_val is not None:
+            self.temp_history.append(temp_val)
+        active_p = next((p for p in self.pstates if p.get("code") == self.active_pstate or p.get("active")), None)
+        if active_p:
+            self.clock_history.append(active_p["core"])
+        watts = estimate_power_watts(self.active_pstate)
+        if watts is not None:
+            self.watt_history.append(watts)
+        busy_val = self.telemetry.get("gpu_busy_percent")
+        if busy_val is not None:
+            self.busy_history.append(busy_val)
 
     def safe_addstr(self, y, x, text, attr=0):
         h, w = self.screen.getmaxyx()
@@ -566,6 +687,7 @@ class NouveauTUI:
                 ("a", "Auto Mode"),
                 ("R", "Reload Daemon"),
                 ("t / - / +", "Throttle Temp"),
+                ("b / l", "Busy / 2D"),
                 ("r", "Refresh"),
             ]
             row2 = [
@@ -741,7 +863,20 @@ class NouveauTUI:
             l_2d = self.telemetry.get("load_2d_state", "07")
             b_str = f"HW Busy Thresholds: Low {b_lo}% | High {b_hi}% ([b] Set)  •  2D Load State: [{l_2d}] ([l] Cycle)"
             self.safe_addstr(y + 4, 6, b_str[:cols - 8], self.yellow if is_gov_focus else curses.A_DIM)
-            y += 6
+            watts = estimate_power_watts(self.active_pstate)
+            trend_bits = []
+            if watts is not None:
+                trend_bits.append(f"P_est: ~{watts:.1f}W")
+            if self.temp_history:
+                trend_bits.append(f"Temp [{render_sparkline(self.temp_history, 30.0, 95.0, 12)}]")
+            if self.clock_history:
+                max_c = max((p["core"] for p in self.pstates), default=590) if self.pstates else 590
+                trend_bits.append(f"Clk [{render_sparkline(self.clock_history, 0.0, max_c, 12)}]")
+            if self.busy_history:
+                trend_bits.append(f"Busy [{render_sparkline(self.busy_history, 0.0, 100.0, 12)}] {self.busy_history[-1]:.0f}%")
+            if trend_bits:
+                self.safe_addstr(y + 5, 6, (" • ".join(trend_bits))[:cols - 8], self.green if is_gov_focus else curses.A_DIM)
+            y += 7
 
             # Divider between Governor and P-States
             self.safe_addstr(y, 4, "Performance States (Selecting coordinates lock while preserving thermal safety):", curses.A_DIM)
@@ -807,7 +942,11 @@ class NouveauTUI:
                 arrow = Style.arrow_focused if is_focused else Style.arrow
 
                 self.safe_addstr(y, 2, f" {arrow} ", self.cyan | curses.A_BOLD if is_focused else curses.A_NORMAL)
-                line_str = f"PID {c['pid']:<7}  •  {c['cmd']}"
+                fd = c.get("fdinfo")
+                if fd:
+                    line_str = f"PID {c['pid']:<7}  •  {c['cmd']:<18}  —  VRAM: {fd['vram_mib']:.1f} MiB (Res: {fd['resident_vram_mib']:.1f} MiB) | GTT: {fd['gtt_mib']:.1f} MiB"
+                else:
+                    line_str = f"PID {c['pid']:<7}  •  {c['cmd']}"
 
                 self.safe_addstr(y, 6, line_str[:cols - 10], curses.A_BOLD if is_focused else curses.A_NORMAL)
                 y += 2
@@ -821,6 +960,17 @@ class NouveauTUI:
             temp_v = self.telemetry.get("temp_val")
             th_status = "THROTTLED (Cap: 07)" if (temp_v and temp_v >= th_temp) else "Normal (Cap: 07)"
 
+            watts = estimate_power_watts(self.active_pstate)
+            p_est_str = f"~{watts:.1f} W (P-State {self.active_pstate})" if watts is not None else "N/A"
+            trend_bits = []
+            if self.temp_history:
+                trend_bits.append(f"Temp [{render_sparkline(self.temp_history, 30.0, 95.0, 12)}]")
+            if self.watt_history:
+                trend_bits.append(f"P_est [{render_sparkline(self.watt_history, 0.0, 50.0, 12)}]")
+            if self.busy_history:
+                trend_bits.append(f"Busy [{render_sparkline(self.busy_history, 0.0, 100.0, 12)}] {self.busy_history[-1]:.0f}%")
+            trends_str = "  |  ".join(trend_bits) if trend_bits else "Collecting..."
+
             stats_rows = [
                 ("GPU Chipset", "NVIDIA GF106M (GeForce GT 555M / Fermi)"),
                 ("Driver Backend", "nouveau (Mesa / Linux DRM)"),
@@ -828,6 +978,8 @@ class NouveauTUI:
                 ("Core Temperature", self.telemetry.get("temp", "N/A")),
                 ("Thermal Throttle Limit", f"{th_temp} °C ({th_status})"),
                 ("Core Voltage", self.telemetry.get("volt", "N/A")),
+                ("Est. Board Power", p_est_str),
+                ("Live Trends", trends_str),
                 ("Fan Speed", self.telemetry.get("fan", "N/A")),
                 ("PCIe Link Status", self.telemetry.get("pcie", "N/A")),
                 ("VRAM Usage", self.telemetry.get("vram", "N/A")),

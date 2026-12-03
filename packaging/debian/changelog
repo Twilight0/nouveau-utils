@@ -1,3 +1,11 @@
+nouveau-utils (2.5.0-1) unstable; urgency=medium
+
+  * Release v2.5.0: Per-client DRM fdinfo VRAM/GTT accounting, live ASCII
+    sparklines & estimated wattage (P_est), and battery 07 cap / PCIe Gen1/Gen2
+    status alignment across nouveau-dynclockd, nouveau-ctrl, and nouveau-tui.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Thu, 03 Dec 2026 17:58:00 +0200
+
 nouveau-utils (2.4.1-1) unstable; urgency=medium
 
   * Release v2.4.1: Add nouveau-ctrl set_busy_threshold / set_load_2d_state

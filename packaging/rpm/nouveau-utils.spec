@@ -1,5 +1,5 @@
 Name:           nouveau-utils
-Version:        2.4.1
+Version:        2.5.0
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
 License:        GPL-2.0-only

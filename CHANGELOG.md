@@ -2,6 +2,19 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.5.0] - 2026-12-03
+
+### Added
+- **Per-client VRAM / GTT telemetry via DRM `fdinfo` (`nouveau-ctrl`, `nouveau-tui`)**:
+  - Parse `/proc/<pid>/fdinfo/*` (`drm-total-vram`, `drm-resident-vram`, `drm-total-gtt`) exposed by `nouveau-dkms` 3.1.0+, deduplicating shared `drm-client-id` file descriptors per PID, with graceful fallback on older kernels.
+- **Estimated board wattage ($P_{\text{est}}$) & live ASCII sparklines (`nouveau-ctrl watch`, `nouveau-tui`)**:
+  - Added P-state wattage estimation (`03`: ~4.2 W, `07`: ~8.5 W, `0a`: ~19.5 W, `0f`: ~38.0 W, `10`: ~46.5 W) and rolling Unicode block sparklines (` ▂▃▄▅▆▇█`) for temperature, core clock, estimated power, and hardware GPU busyness (`gpu_busy_percent`).
+- **Tests**: Added `test_v250_fdinfo_sparkline_power_and_battery_cap` in `tests/test_nouveau_utils.py`.
+
+### Changed
+- **Battery `07` cap & AC/DC PCIe status alignment (`nouveau-dynclockd.py`, `nouveau-ctrl`, `nouveau-tui`)**:
+  - Clearly surface kernel & daemon battery `07` capping (`PCIe Gen1 2.5 GT/s`) vs AC (`07+ unlocked — PCIe Gen2 5.0 GT/s`), matching `nouveau-dkms` 3.1.0, and enforce `battery_throttled` during manual lock requests (`0a`/`0f`/`10` -> `07`).
+
 ## [2.4.1] - 2026-11-29
 
 ### Added

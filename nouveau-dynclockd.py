@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.4.1)
+nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.5.0)
 Efficient, event-driven detection using kernel DRM client tracking, hardware interrupt rates,
 120 Hz display-aware idle floor clamping, per-application profiles, and PowerMizer hold-down hysteresis.
 
@@ -960,7 +960,7 @@ def main():
     init_idle = get_effective_idle_state((disp_clk, disp_ref, disp_active))
 
     print("================================================================================")
-    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.4.1)")
+    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.5.0)")
     print(f" • Configured Idle:    {config['IDLE_STATE']}")
     print(f" • Effective Floor:    {init_idle} (Display: {disp_clk/1000:.1f} MHz dot clk, {disp_ref} Hz)")
     print(f" • 120 Hz Floor Guard: {'Enabled (clamps to 07)' if config['DISPLAY_120HZ_FLOOR'] else 'Disabled'}")
@@ -1023,18 +1023,19 @@ def main():
         on_battery = config["BATTERY_CAP"] and power == "BAT"
         if on_battery and not battery_throttled:
             battery_throttled = True
-            print("[!] On battery power (DC): capping max clock to state 07.")
+            print("[!] On battery power (DC): kernel & daemon capping max clock to state 07 (PCIe Gen1 2.5 GT/s).")
             sys.stdout.flush()
         elif not on_battery and battery_throttled:
             battery_throttled = False
-            print("[✓] AC power restored: full capability unlocked.")
+            print("[✓] AC power restored: full capability unlocked (PCIe Gen2 5.0 GT/s).")
             sys.stdout.flush()
 
         # 3. Check manual lock override (/run/nouveau/mode)
         mode_mtime = os.path.getmtime(MODE_PATH) if os.path.exists(MODE_PATH) else 0
         manual_state = read_manual_lock()
         if manual_state:
-            target_state = "07" if (thermal_throttled and manual_state in ("0f", "10")) else manual_state
+            capped = thermal_throttled or battery_throttled
+            target_state = "07" if (capped and manual_state in ("0a", "0f", "10")) else manual_state
             current_hardware_state = get_current_pstate()
             if current_hardware_state != target_state:
                 set_pstate(target_state, f"manual lock {manual_state}")

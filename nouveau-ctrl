@@ -10,6 +10,7 @@ Usage:
   nouveau-ctrl watch [-i SECONDS]
 """
 import argparse
+from collections import deque
 import glob
 import os
 import re
@@ -49,6 +50,52 @@ PSTATE_LABELS = {
     "0f": "P0  Full 3D Performance",
     "10": "OC  Boost / Overclock",
 }
+PSTATE_WATTS = {
+    "03": 4.2,
+    "07": 8.5,
+    "0a": 19.5,
+    "0f": 38.0,
+    "10": 46.5,
+}
+SPARK_CHARS = " ▂▃▄▅▆▇█"
+
+
+def render_sparkline(samples, min_val=0.0, max_val=100.0, width=20):
+    """Render a compact ASCII/Unicode block sparkline for recent numeric samples."""
+    vals = list(samples)[-width:]
+    if not vals:
+        return ""
+    span = max_val - min_val
+    if span <= 0:
+        span = 1.0
+    out = []
+    for v in vals:
+        norm = (v - min_val) / span
+        idx = max(0, min(7, int(round(norm * 7))))
+        out.append(SPARK_CHARS[idx])
+    return "".join(out)
+
+
+def estimate_power_watts(active_id):
+    """Estimate board power draw in Watts from active P-state."""
+    if not active_id:
+        return None
+    return PSTATE_WATTS.get(str(active_id).lower())
+
+
+def get_snapshot_field(key, snapshot_path="/run/nouveau/status"):
+    """Read a single key from /run/nouveau/status if present."""
+    try:
+        if os.path.exists(snapshot_path):
+            with open(snapshot_path, "r") as f:
+                for line in f:
+                    if "=" in line:
+                        k, v = line.strip().split("=", 1)
+                        if k == key:
+                            return v
+    except Exception:
+        pass
+    return None
 
 def read_privileged_file(paths, bypass_snapshot=False):
     """Reads a file, attempting unprivileged /run/nouveau snapshot first, then direct read, then sudo."""
@@ -414,6 +461,72 @@ def get_vram_data():
     pct = (100.0 * used_mib / total_mib) if (used_mib is not None and total_mib) else None
     return {"total_mib": total_mib, "used_mib": used_mib, "pct": pct, "source": source}
 
+def parse_drm_size_mib(val_str):
+    """Parse DRM fdinfo size strings like '11932 KiB', '64 MiB', or '0' into MiB."""
+    if not val_str:
+        return None
+    parts = val_str.strip().split()
+    try:
+        num = float(parts[0])
+    except (ValueError, IndexError):
+        return None
+    unit = parts[1].lower() if len(parts) > 1 else "b"
+    if unit == "kib":
+        return num / 1024.0
+    if unit == "mib":
+        return num
+    if unit == "gib":
+        return num * 1024.0
+    return num / (1024.0 * 1024.0)
+
+
+def get_pid_drm_fdinfo(pid, proc_root="/proc"):
+    """Read per-PID nouveau VRAM/GTT usage from /proc/<pid>/fdinfo/*, deduplicated by drm-client-id."""
+    fdinfo_dir = os.path.join(proc_root, str(pid), "fdinfo")
+    if not os.path.isdir(fdinfo_dir):
+        return None
+    clients_by_id = {}
+    try:
+        entries = os.listdir(fdinfo_dir)
+    except OSError:
+        return None
+
+    for fd_name in entries:
+        fpath = os.path.join(fdinfo_dir, fd_name)
+        try:
+            with open(fpath, "r") as f:
+                content = f.read()
+        except OSError:
+            continue
+        if "drm-driver:" not in content:
+            continue
+        kv = {}
+        for line in content.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                kv[k.strip()] = v.strip()
+        if kv.get("drm-driver") != "nouveau":
+            continue
+        if "drm-total-vram" not in kv and "drm-total-gtt" not in kv:
+            continue
+        cid = kv.get("drm-client-id") or f"fd:{fd_name}"
+        if cid in clients_by_id:
+            continue
+        clients_by_id[cid] = {
+            "vram_mib": parse_drm_size_mib(kv.get("drm-total-vram")) or 0.0,
+            "resident_vram_mib": parse_drm_size_mib(kv.get("drm-resident-vram")) or 0.0,
+            "gtt_mib": parse_drm_size_mib(kv.get("drm-total-gtt")) or 0.0,
+        }
+
+    if not clients_by_id:
+        return None
+    return {
+        "vram_mib": sum(c["vram_mib"] for c in clients_by_id.values()),
+        "resident_vram_mib": sum(c["resident_vram_mib"] for c in clients_by_id.values()),
+        "gtt_mib": sum(c["gtt_mib"] for c in clients_by_id.values()),
+    }
+
+
 def get_drm_clients():
     raw = read_privileged_file(CLIENTS_CANDIDATES)
     if not raw:
@@ -426,10 +539,11 @@ def get_drm_clients():
             comm = parts[0]
             tgid = parts[1]
             if comm not in ("systemd-logind", "<unset>"):
-                clients.append({"command": comm, "pid": tgid, "raw": l})
+                fdinfo = get_pid_drm_fdinfo(tgid)
+                clients.append({"command": comm, "pid": tgid, "raw": l, "fdinfo": fdinfo})
     return clients
 
-def cmd_status(args):
+def cmd_status(args, watch_history=None):
     bypass = getattr(args, "_bypass_snapshot", False)
     states, active_id, live = get_pstates_data(bypass_snapshot=bypass)
     hw = get_hwmon_data()
@@ -487,7 +601,23 @@ def cmd_status(args):
     recover_str = "\033[33;1mEnabled (Dev — reloads on WEDGED=rebind)\033[0m" if recover_enabled else "\033[2mDisabled (Default)\033[0m"
 
     power = get_power_source()
-    power_str = {"AC": "AC (unlimited 0f/10)", "BAT": "Battery DC (capped 07)"}.get(power, "Unknown")
+    power_str = {
+        "AC": "AC (07+ unlocked — PCIe Gen2 5.0 GT/s)",
+        "BAT": "Battery DC (kernel-capped at 07 — PCIe Gen1 2.5 GT/s)",
+    }.get(power, "Unknown")
+
+    if pcie_cur and power == "BAT" and "Gen1" in pcie_cur:
+        pcie_str += " [Battery 07 cap]"
+
+    watts = estimate_power_watts(active_id)
+    busy_raw = get_snapshot_field("gpu_busy_percent")
+    busy_val = float(busy_raw) if busy_raw and busy_raw.replace(".", "", 1).isdigit() else None
+    if watts is not None:
+        power_est_str = f"~{watts:.1f} W (P-State {active_id})"
+        if busy_val is not None:
+            power_est_str += f"  |  HW Busy: {busy_val:.0f}%"
+    else:
+        power_est_str = "N/A"
 
     vram = get_vram_data()
     if vram["total_mib"] and vram["used_mib"] is not None:
@@ -499,12 +629,37 @@ def cmd_status(args):
 
     print(f" • Temperature:    {temp_str}")
     print(f" • Core Voltage:   {volt_str}")
+    print(f" • Est. Power:     {power_est_str}")
     print(f" • Fan Speed:      {fan_str}")
     print(f" • PCIe Link:      {pcie_str}")
     print(f" • VRAM Usage:     {vram_str}")
     print(f" • Power Source:   {power_str}")
     print(f" • Dynamic Daemon: nouveau-dynclockd ({daemon_str})")
     print(f" • Auto-Recover:   {recover_str}")
+
+    if watch_history is not None:
+        if temp_c is not None:
+            watch_history["temp"].append(temp_c)
+        core_mhz = live["core"] if live else (states[active_id]["core"] if active_id and active_id in states else None)
+        if core_mhz is not None:
+            watch_history["core"].append(core_mhz)
+        if watts is not None:
+            watch_history["watts"].append(watts)
+        if busy_val is not None:
+            watch_history["busy"].append(busy_val)
+        max_core = max((s["core"] for s in states.values()), default=700) if states else 700
+        trend_parts = []
+        if watch_history["temp"]:
+            trend_parts.append(f"Temp [{render_sparkline(watch_history['temp'], 30.0, 95.0, 16)}] {watch_history['temp'][-1]:.1f}°C")
+        if watch_history["core"]:
+            trend_parts.append(f"Core [{render_sparkline(watch_history['core'], 0.0, max_core, 16)}] {watch_history['core'][-1]} MHz")
+        if watch_history["watts"]:
+            trend_parts.append(f"P_est [{render_sparkline(watch_history['watts'], 0.0, 50.0, 16)}] ~{watch_history['watts'][-1]:.1f}W")
+        if watch_history["busy"]:
+            trend_parts.append(f"Busy [{render_sparkline(watch_history['busy'], 0.0, 100.0, 16)}] {watch_history['busy'][-1]:.0f}%")
+        if trend_parts:
+            print(" • Live Trends:    " + "  |  ".join(trend_parts))
+
     print("--------------------------------------------------------------------------------")
 
     # P-States Table
@@ -524,9 +679,15 @@ def cmd_status(args):
         print(" Active DRM / 3D Clients:")
         unique_clients = {}
         for c in clients:
-            unique_clients[c["command"]] = c["pid"]
-        for comm, pid in unique_clients.items():
-            print(f"   • {comm:<20} (PID: {pid})")
+            unique_clients[c["command"]] = c
+        for comm, c in unique_clients.items():
+            pid = c["pid"]
+            fd = c.get("fdinfo")
+            if fd:
+                mem_str = f"  —  VRAM: {fd['vram_mib']:.1f} MiB (Res: {fd['resident_vram_mib']:.1f} MiB) | GTT: {fd['gtt_mib']:.1f} MiB"
+            else:
+                mem_str = ""
+            print(f"   • {comm:<20} (PID: {pid}){mem_str}")
     else:
         print(" Active DRM / 3D Clients: None detected (Idle Desktop)")
     print("================================================================================")
@@ -729,10 +890,16 @@ def cmd_recover(args):
 
 def cmd_watch(args):
     interval = max(0.5, args.interval)
+    watch_history = {
+        "temp": deque(maxlen=20),
+        "core": deque(maxlen=20),
+        "watts": deque(maxlen=20),
+        "busy": deque(maxlen=20),
+    }
     try:
         while True:
             os.system("clear" if os.name == "posix" else "cls")
-            cmd_status(args)
+            cmd_status(args, watch_history=watch_history)
             print(f"\n[Live Monitor: updating every {interval}s — Press Ctrl+C to exit]")
             time.sleep(interval)
     except KeyboardInterrupt:

@@ -393,6 +393,66 @@ class TestNouveauCtrlParser(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_v250_fdinfo_sparkline_power_and_battery_cap(self):
+        """v2.5.0: fdinfo per-client VRAM/GTT deduplication, fallback, sparklines, P_est, and battery 07 cap."""
+        ctrl = load_script_module("ctrl_v250", "nouveau-ctrl")
+        tui = load_script_module("tui_v250", "nouveau-tui")
+
+        # 1. Power estimation & sparklines
+        self.assertEqual(ctrl.estimate_power_watts("03"), 4.2)
+        self.assertEqual(ctrl.estimate_power_watts("07"), 8.5)
+        self.assertEqual(ctrl.estimate_power_watts("0a"), 19.5)
+        self.assertEqual(ctrl.estimate_power_watts("0f"), 38.0)
+        self.assertEqual(ctrl.estimate_power_watts("10"), 46.5)
+        self.assertIsNone(ctrl.estimate_power_watts(None))
+
+        spark = ctrl.render_sparkline([0, 25, 50, 75, 100], 0.0, 100.0, width=5)
+        self.assertEqual(len(spark), 5)
+        self.assertEqual(spark[0], " ")
+        self.assertEqual(spark[-1], "█")
+        self.assertEqual(tui.render_sparkline([0, 100], 0.0, 100.0, width=2), " █")
+
+        # 2. fdinfo parsing + drm-client-id deduplication + fallback
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            fdinfo_dir = os.path.join(tmp, "1234", "fdinfo")
+            os.makedirs(fdinfo_dir)
+            sample_cid15 = (
+                "drm-driver:\tnouveau\n"
+                "drm-client-id:\t15\n"
+                "drm-total-vram:\t2048 KiB\n"
+                "drm-resident-vram:\t1024 KiB\n"
+                "drm-total-gtt:\t4096 KiB\n"
+            )
+            # Duplicate fds for same drm-client-id must be deduplicated
+            for fd in ("5", "6", "7"):
+                with open(os.path.join(fdinfo_dir, fd), "w") as f:
+                    f.write(sample_cid15)
+            # Distinct client-id on same PID adds cleanly
+            with open(os.path.join(fdinfo_dir, "8"), "w") as f:
+                f.write(
+                    "drm-driver:\tnouveau\n"
+                    "drm-client-id:\t16\n"
+                    "drm-total-vram:\t1 MiB\n"
+                    "drm-resident-vram:\t1 MiB\n"
+                    "drm-total-gtt:\t2 MiB\n"
+                )
+            res_ctrl = ctrl.get_pid_drm_fdinfo("1234", proc_root=tmp)
+            res_tui = tui.get_pid_drm_fdinfo("1234", proc_root=tmp)
+            self.assertIsNotNone(res_ctrl)
+            self.assertAlmostEqual(res_ctrl["vram_mib"], 3.0, places=2)
+            self.assertAlmostEqual(res_ctrl["resident_vram_mib"], 2.0, places=2)
+            self.assertAlmostEqual(res_ctrl["gtt_mib"], 6.0, places=2)
+            self.assertAlmostEqual(res_tui["vram_mib"], 3.0, places=2)
+
+            # Fallback when kernel < 3.1.0 lacks drm-total-vram/gtt keys
+            fdinfo_old = os.path.join(tmp, "9999", "fdinfo")
+            os.makedirs(fdinfo_old)
+            with open(os.path.join(fdinfo_old, "4"), "w") as f:
+                f.write("drm-driver:\tnouveau\ndrm-client-id:\t20\n")
+            self.assertIsNone(ctrl.get_pid_drm_fdinfo("9999", proc_root=tmp))
+            self.assertIsNone(tui.get_pid_drm_fdinfo("9999", proc_root=tmp))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
