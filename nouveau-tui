@@ -8,6 +8,7 @@ Designed with a clean, focused 3-tab layout matching pulsemixer / qpowerconfig:
 """
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import curses
 import glob
 import os
@@ -26,6 +27,8 @@ PSTATE_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "pstate")
 CLIENTS_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "clients")
 STATUS_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "status")
 MODE_PATH = os.path.join(SNAPSHOT_DIR, "mode")
+UNSAFE_SMM_HWMON_DRIVERS = {"dell_smm", "i8k"}
+_CACHED_DMESG_TOTAL_MIB = None
 
 PSTATE_DESCRIPTIONS = {
     "03": "P12 Low-Power Standby / Idle",
@@ -100,7 +103,7 @@ def read_debugfs_file(path):
             return f.read()
     except Exception:
         pass
-    return run_cmd(f"sudo /bin/cat {path} 2>/dev/null", timeout=1)
+    return run_cmd(f"sudo -n /bin/cat {path} 2>/dev/null", timeout=1)
 
 def save_config_keys(updates, conf_path=None):
     target_path = conf_path or CONFIG_PATH
@@ -228,7 +231,14 @@ def get_pstates():
             })
     return pstates, active_code
 
-def get_telemetry():
+def _read_sysfs(path):
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+def get_telemetry(include_smm=False):
     temp_str = "N/A"
     temp_val = None
     volt_str = "N/A"
@@ -236,53 +246,52 @@ def get_telemetry():
     pcie_str = "N/A"
     throttle_temp = 80
 
-    for hwmon in glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*/"):
-        try:
-            t_val = int(open(os.path.join(hwmon, "temp1_input")).read().strip())
-            temp_val = t_val / 1000.0
-            temp_str = f"{temp_val:.1f} °C"
-        except Exception:
-            pass
-        try:
-            v_val = int(open(os.path.join(hwmon, "in0_input")).read().strip())
-            volt_str = f"{v_val / 1000.0:.3f} V"
-        except Exception:
-            pass
-        try:
-            f_val = open(os.path.join(hwmon, "fan1_input")).read().strip()
-            if f_val.isdigit():
-                fan_str = f"{f_val} RPM (GPU Fan)"
-        except Exception:
-            pass
+    gpu_hwmons = glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*/")
+    if not gpu_hwmons:
+        for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
+            if _read_sysfs(os.path.join(p, "name")) == "nouveau":
+                gpu_hwmons = [p]
+                break
 
-    # Platform/System Fan (e.g. dell_smm)
+    for hwmon in gpu_hwmons:
+        raw_temp = _read_sysfs(os.path.join(hwmon, "temp1_input"))
+        if raw_temp and raw_temp.isdigit():
+            temp_val = int(raw_temp) / 1000.0
+            temp_str = f"{temp_val:.1f} °C"
+        raw_volt = _read_sysfs(os.path.join(hwmon, "in0_input"))
+        if raw_volt and raw_volt.isdigit():
+            volt_str = f"{int(raw_volt) / 1000.0:.3f} V"
+        raw_fan = _read_sysfs(os.path.join(hwmon, "fan1_input"))
+        if raw_fan and raw_fan.isdigit():
+            fan_str = f"{raw_fan} RPM (GPU Fan)"
+
+    # Safe platform fan fallback (skipping SMM drivers like dell_smm unless --smm-fan is opted in)
     if fan_str == "N/A":
         for hw_path in glob.glob("/sys/class/hwmon/hwmon*/"):
+            drv_name = _read_sysfs(os.path.join(hw_path, "name")) or ""
+            if not include_smm and drv_name in UNSAFE_SMM_HWMON_DRIVERS:
+                fan_str = f"N/A ({drv_name} SMM skipped)"
+                continue
             for f in glob.glob(os.path.join(hw_path, "fan*_input")):
-                try:
-                    f_val = open(f).read().strip()
-                    if f_val.isdigit():
-                        lbl_file = f.replace("_input", "_label")
-                        lbl = open(lbl_file).read().strip() if os.path.exists(lbl_file) else "Processor Fan"
-                        fan_str = f"{f_val} RPM ({lbl})"
-                        break
-                except Exception:
-                    pass
-            if fan_str != "N/A":
+                f_val = _read_sysfs(f)
+                if f_val and f_val.isdigit():
+                    lbl_file = f.replace("_input", "_label")
+                    lbl = _read_sysfs(lbl_file) or "Processor Fan"
+                    fan_str = f"{f_val} RPM ({lbl})"
+                    break
+            if fan_str != "N/A" and "SMM skipped" not in fan_str:
                 break
 
     # PCIe Link
     dev_path = "/sys/bus/pci/devices/0000:01:00.0/"
-    try:
-        cur_spd = open(dev_path + "current_link_speed").read().strip()
-        cur_wid = open(dev_path + "current_link_width").read().strip()
-        max_spd = open(dev_path + "max_link_speed").read().strip()
-        max_wid = open(dev_path + "max_link_width").read().strip()
+    cur_spd = _read_sysfs(dev_path + "current_link_speed")
+    cur_wid = _read_sysfs(dev_path + "current_link_width")
+    max_spd = _read_sysfs(dev_path + "max_link_speed")
+    max_wid = _read_sysfs(dev_path + "max_link_width")
+    if cur_spd and cur_wid and max_spd and max_wid:
         gen_cur = " (Gen1)" if "2.5" in cur_spd else (" (Gen2)" if "5.0" in cur_spd else "")
         gen_max = " (Gen1)" if "2.5" in max_spd else (" (Gen2)" if "5.0" in max_spd else "")
         pcie_str = f"{cur_spd.replace(' PCIe', '')}{gen_cur} x{cur_wid}  [Max: {max_spd.replace(' PCIe', '')}{gen_max} x{max_wid}]"
-    except Exception:
-        pass
 
     # Read configured throttle & busyness limits
     busy_high_threshold = 75
@@ -469,6 +478,16 @@ def get_clients():
 
 def get_power_source():
     try:
+        if os.path.exists(STATUS_SNAPSHOT) and (time.time() - os.path.getmtime(STATUS_SNAPSHOT)) < 15:
+            with open(STATUS_SNAPSHOT, "r") as f:
+                for line in f:
+                    if line.startswith("power_source="):
+                        val = line.split("=", 1)[1].strip()
+                        if val in ("AC", "BAT"):
+                            return val
+    except Exception:
+        pass
+    try:
         base = "/sys/class/power_supply"
         if not os.path.isdir(base):
             return "UNKNOWN"
@@ -507,16 +526,8 @@ def get_power_source():
         return "UNKNOWN"
 
 def get_vram_data():
+    global _CACHED_DMESG_TOTAL_MIB
     total_mib = None
-    try:
-        for cmd in ("journalctl -k -b 0 2>/dev/null", "dmesg 2>/dev/null"):
-            out = run_cmd(cmd, timeout=5)
-            m = re.search(r"drm:\s*VRAM:\s*(\d+)\s*MiB", out or "")
-            if m:
-                total_mib = int(m.group(1))
-                break
-    except Exception:
-        pass
     used_mib = None
     source = None
     try:
@@ -538,39 +549,55 @@ def get_vram_data():
                     pass
     except Exception:
         pass
-    try:
-        raw = read_debugfs_file(PSTATE_PATH)
-        if raw:
-            m = re.search(r"VRAM:\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", raw)
-            if m:
-                used_mib = float(m.group(1))
-                total_mib = int(m.group(2))
-                source = "pstate"
-    except Exception:
-        pass
-    try:
-        for node in ("/sys/kernel/debug/dri/0/gpuva",
-                      "/sys/kernel/debug/dri/0000:01:00.0/gpuva"):
-            raw = read_debugfs_file(node)
-            if not raw:
-                continue
-            total_bytes = 0
-            for line in raw.splitlines():
-                if "|" not in line or "start" in line.lower():
+    if used_mib is None or total_mib is None:
+        try:
+            raw = read_debugfs_file(PSTATE_PATH)
+            if raw:
+                m = re.search(r"VRAM:\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", raw)
+                if m:
+                    used_mib = float(m.group(1))
+                    total_mib = int(m.group(2))
+                    source = "pstate"
+        except Exception:
+            pass
+    if used_mib is None:
+        try:
+            for node in ("/sys/kernel/debug/dri/0/gpuva",
+                          "/sys/kernel/debug/dri/0000:01:00.0/gpuva"):
+                raw = read_debugfs_file(node)
+                if not raw:
                     continue
-                parts = [p.strip() for p in line.split("|")]
-                hexes = [p for p in parts if re.fullmatch(r"0x[0-9a-fA-F]+", p)]
-                if len(hexes) >= 2:
-                    try:
-                        total_bytes += int(hexes[1], 16)
-                    except ValueError:
+                total_bytes = 0
+                for line in raw.splitlines():
+                    if "|" not in line or "start" in line.lower():
                         continue
-            if total_bytes > 0:
-                used_mib = total_bytes / (1024.0 * 1024.0)
-                source = "gpuva"
-                break
-    except Exception:
-        pass
+                    parts = [p.strip() for p in line.split("|")]
+                    hexes = [p for p in parts if re.fullmatch(r"0x[0-9a-fA-F]+", p)]
+                    if len(hexes) >= 2:
+                        try:
+                            total_bytes += int(hexes[1], 16)
+                        except ValueError:
+                            continue
+                if total_bytes > 0:
+                    used_mib = total_bytes / (1024.0 * 1024.0)
+                    source = "gpuva"
+                    break
+        except Exception:
+            pass
+    if total_mib is None:
+        if _CACHED_DMESG_TOTAL_MIB is not None:
+            total_mib = _CACHED_DMESG_TOTAL_MIB
+        else:
+            try:
+                for cmd in ("journalctl -k -b 0 2>/dev/null", "dmesg 2>/dev/null"):
+                    out = run_cmd(cmd, timeout=5)
+                    m = re.search(r"drm:\s*VRAM:\s*(\d+)\s*MiB", out or "")
+                    if m:
+                        total_mib = int(m.group(1))
+                        _CACHED_DMESG_TOTAL_MIB = total_mib
+                        break
+            except Exception:
+                pass
     return {"total_mib": total_mib, "used_mib": used_mib, "source": source}
 
 class Style:
@@ -588,8 +615,9 @@ class Style:
 class NouveauTUI:
     MODE_NAMES = ["1 P-States & Governor", "2 3D Clients", "3 Telemetry"]
 
-    def __init__(self, stdscr):
+    def __init__(self, stdscr, include_smm=False):
         self.screen = stdscr
+        self.include_smm = include_smm
         self.active_mode = 0
         self.focus_idx = 0
         self.top_idx = 0
@@ -643,9 +671,13 @@ class NouveauTUI:
             self.green = self.yellow = self.red = self.cyan = self.inv = self.magenta = self.badge = self.tab_active = self.key_badge = curses.A_NORMAL
 
     def refresh_data(self):
-        self.pstates, self.active_pstate = get_pstates()
-        self.telemetry = get_telemetry()
-        self.clients = get_clients()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_p = pool.submit(get_pstates)
+            f_t = pool.submit(get_telemetry, include_smm=self.include_smm)
+            f_c = pool.submit(get_clients)
+            self.pstates, self.active_pstate = f_p.result()
+            self.telemetry = f_t.result()
+            self.clients = f_c.result()
         temp_val = self.telemetry.get("temp_val")
         if temp_val is not None:
             self.temp_history.append(temp_val)
@@ -1231,7 +1263,8 @@ class NouveauTUI:
             self.refresh_data()
 
 def main():
-    curses.wrapper(lambda stdscr: NouveauTUI(stdscr).run())
+    include_smm = "--smm-fan" in sys.argv[1:]
+    curses.wrapper(lambda stdscr: NouveauTUI(stdscr, include_smm=include_smm).run())
 
 if __name__ == "__main__":
     main()

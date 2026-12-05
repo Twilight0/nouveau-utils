@@ -453,6 +453,95 @@ class TestNouveauCtrlParser(unittest.TestCase):
             self.assertIsNone(ctrl.get_pid_drm_fdinfo("9999", proc_root=tmp))
             self.assertIsNone(tui.get_pid_drm_fdinfo("9999", proc_root=tmp))
 
+    def test_v260_skip_smm_fan_and_fast_vram_power_snapshot(self):
+        """v2.6.0: dell_smm/i8k fan reads are skipped by default (avoiding SMM CPU freeze), opt-in via --smm-fan, and vram/power skip journalctl/sudo/sysfs when snapshots exist."""
+        ctrl = load_script_module("ctrl_v260", "nouveau-ctrl")
+        tui = load_script_module("tui_v260", "nouveau-tui")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_hw = os.path.join(tmp, "gpu_hwmon")
+            smm_hw = os.path.join(tmp, "smm_hwmon")
+            os.makedirs(gpu_hw)
+            os.makedirs(smm_hw)
+            with open(os.path.join(gpu_hw, "name"), "w") as f:
+                f.write("nouveau\n")
+            with open(os.path.join(gpu_hw, "temp1_input"), "w") as f:
+                f.write("49000\n")
+            with open(os.path.join(smm_hw, "name"), "w") as f:
+                f.write("dell_smm\n")
+            smm_fan = os.path.join(smm_hw, "fan1_input")
+            with open(smm_fan, "w") as f:
+                f.write("3743\n")
+
+            def fake_glob(pattern):
+                if "card0" in pattern:
+                    return [gpu_hw]
+                if pattern == "/sys/class/hwmon/hwmon*/":
+                    return [smm_hw]
+                if "fan*_input" in pattern and smm_hw in pattern:
+                    return [smm_fan]
+                return []
+
+            orig_read_sysfs = ctrl.read_sysfs
+            read_paths = []
+
+            def spy_read_sysfs(p):
+                read_paths.append(p)
+                return orig_read_sysfs(p)
+
+            with mock.patch("glob.glob", side_effect=fake_glob), \
+                 mock.patch.object(ctrl, "read_sysfs", side_effect=spy_read_sysfs):
+                hw = ctrl.get_hwmon_data(include_smm=False)
+                self.assertEqual(hw["temp_c"], 49.0)
+                self.assertNotIn("fan_rpm", hw)
+                self.assertEqual(hw["fan_skipped_smm"], "dell_smm")
+                self.assertNotIn(smm_fan, read_paths)
+
+                hw_opt = ctrl.get_hwmon_data(include_smm=True)
+                self.assertEqual(hw_opt["fan_rpm"], 3743)
+                self.assertIn(smm_fan, read_paths)
+
+            # Fast snapshot paths for get_vram_data and get_power_source (0 subprocess calls)
+            snap_status = os.path.join(tmp, "status")
+            with open(snap_status, "w") as f:
+                f.write("power_source=AC\ngpu_busy_percent=12\n")
+            self.assertEqual(ctrl.get_power_source(snapshot_path=snap_status), "AC")
+
+            snap_vram = os.path.join(tmp, "vram")
+            with open(snap_vram, "w") as f:
+                f.write("used_mib=400.0\ntotal_mib=3072\nsource=pstate\n")
+
+            orig_exists = os.path.exists
+            orig_open = open
+            orig_getmtime = os.path.getmtime
+
+            def redir_path(p):
+                if p == "/run/nouveau/vram":
+                    return snap_vram
+                if p == ctrl.PSTATE_CANDIDATES[0]:
+                    return os.path.join(tmp, "missing_pstate")
+                return p
+
+            with mock.patch("os.path.exists", side_effect=lambda p: orig_exists(redir_path(p))), \
+                 mock.patch("os.path.getmtime", side_effect=lambda p: orig_getmtime(redir_path(p))), \
+                 mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(redir_path(p), *a, **kw)), \
+                 mock.patch("subprocess.run", side_effect=AssertionError("must not spawn subprocess when snapshot exists")) as _, \
+                 mock.patch.object(ctrl, "read_privileged_file", return_value=None):
+                v_ctrl = ctrl.get_vram_data()
+                self.assertEqual(v_ctrl["used_mib"], 400.0)
+                self.assertEqual(v_ctrl["total_mib"], 3072)
+                self.assertEqual(v_ctrl["source"], "daemon")
+
+            # Same guarantee for nouveau-tui get_telemetry skipping dell_smm
+            with mock.patch("glob.glob", side_effect=fake_glob), \
+                 mock.patch.object(tui, "get_power_source", return_value="AC"), \
+                 mock.patch.object(tui, "get_vram_data", return_value={"total_mib": 3072, "used_mib": 400.0, "source": "daemon"}), \
+                 mock.patch.object(tui, "run_cmd", return_value="active"):
+                tel = tui.get_telemetry(include_smm=False)
+                self.assertIn("dell_smm SMM skipped", tel["fan"])
+                tel_opt = tui.get_telemetry(include_smm=True)
+                self.assertIn("3743 RPM", tel_opt["fan"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

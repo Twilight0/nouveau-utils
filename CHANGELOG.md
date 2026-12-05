@@ -2,6 +2,22 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.6.0] - 2026-12-05
+
+### Fixed
+- **Eliminate SMM Desktop & Audio Stalls (`nouveau-ctrl`, `nouveau-tui`)**:
+  - Skip scanning slow x86 SMM platform hwmon drivers (`dell_smm`, `i8k`) by default during routine telemetry reads (polling `dell_smm/fan1_input` stalled all CPU cores for `~503 ms`, pausing audio playback and freezing the desktop). Added opt-in `--smm-fan` flag for `status`, `set`, `watch`, and `nouveau-tui`.
+  - Added GPU hwmon discovery fallback across `/sys/class/drm/card*/device/hwmon/hwmon*/` (`name == "nouveau"`).
+- **Eliminate Unnecessary `journalctl`, `sudo`, and ACPI Sysfs Blocking**:
+  - `get_vram_data()` now checks fresh `/run/nouveau/vram` and `pstate` `VRAM:` accounting first, skipping `journalctl -k -b 0` and 6× `sudo -n cat` debugfs probes when already available, and caching fallback `journalctl`/`dmesg` total VRAM in memory.
+  - `get_power_source()` now uses fresh `/run/nouveau/status` (`power_source`) before polling `/sys/class/power_supply/` (`~101 ms` ACPI EC read).
+  - Switched `read_debugfs_file()` fallback in `nouveau-tui` to non-interactive `sudo -n /bin/cat`.
+
+### Changed
+- **Parallel Telemetry Collection (`nouveau-ctrl`, `nouveau-tui`)**:
+  - Execute independent probes in `nouveau-ctrl cmd_status()` and `nouveau-tui refresh_data()` concurrently via `ThreadPoolExecutor`, reducing `nouveau-ctrl status` latency from `~1.43 s` to sub-100 ms.
+- **Tests**: Added `test_v260_skip_smm_fan_and_fast_vram_power_snapshot` in `tests/test_nouveau_utils.py`.
+
 ## [2.5.0] - 2026-12-03
 
 ### Added

@@ -1,3 +1,11 @@
+nouveau-utils (2.6.0-1) unstable; urgency=medium
+
+  * Release v2.6.0: Eliminate dell_smm/i8k SMM desktop/audio freeze, use
+    fast /run/nouveau snapshots in get_vram_data/get_power_source, and
+    parallelize nouveau-ctrl & nouveau-tui telemetry collection.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Sat, 05 Dec 2026 01:00:00 +0200
+
 nouveau-utils (2.5.0-1) unstable; urgency=medium
 
   * Release v2.5.0: Per-client DRM fdinfo VRAM/GTT accounting, live ASCII
