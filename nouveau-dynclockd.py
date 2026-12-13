@@ -23,6 +23,7 @@ import ctypes
 import glob
 import os
 import signal
+import socket
 import sys
 import time
 
@@ -337,8 +338,59 @@ def get_gpu_temp():
     return None
 
 
+class UeventMonitor:
+    """Non-blocking netlink KOBJECT_UEVENT listener for power_supply and drm events."""
+
+    def __init__(self):
+        self.sock = None
+        self.active = False
+        try:
+            proto = getattr(socket, "NETLINK_KOBJECT_UEVENT", 15)
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, proto)
+            sock.setblocking(False)
+            sock.bind((0, 1))
+            self.sock = sock
+            self.active = True
+        except Exception:
+            self.sock = None
+            self.active = False
+
+    @staticmethod
+    def parse_uevent_subsystem(payload):
+        """Extract SUBSYSTEM value from a null-delimited kernel uevent payload."""
+        if not payload:
+            return None
+        try:
+            text = payload.decode("utf-8", errors="ignore") if isinstance(payload, (bytes, bytearray)) else str(payload)
+            for token in text.split("\x00"):
+                if token.startswith("SUBSYSTEM="):
+                    return token.split("=", 1)[1].strip()
+        except Exception:
+            pass
+        return None
+
+    def poll_subsystems(self):
+        """Drain all pending uevents without blocking and return the set of subsystems seen."""
+        seen = set()
+        if not self.sock:
+            return seen
+        while True:
+            try:
+                data = self.sock.recv(4096)
+                if not data:
+                    break
+                sub = self.parse_uevent_subsystem(data)
+                if sub:
+                    seen.add(sub)
+            except (BlockingIOError, InterruptedError):
+                break
+            except Exception:
+                break
+        return seen
+
+
 def get_power_source():
-    """Returns 'AC', 'BAT', or 'UNKNOWN' from /sys/class/power_supply/."""
+    """Returns 'AC', 'BAT', or 'UNKNOWN' from /sys/class/power_supply/ (skipping peripheral Device batteries)."""
     try:
         if not os.path.isdir(POWER_SUPPLY_BASE):
             return "UNKNOWN"
@@ -346,6 +398,15 @@ def get_power_source():
         bat_status = None
         for name in os.listdir(POWER_SUPPLY_BASE):
             node = os.path.join(POWER_SUPPLY_BASE, name)
+            # Ignore peripheral batteries (e.g. Bluetooth game controllers, mice)
+            try:
+                scope_path = os.path.join(node, "scope")
+                if os.path.exists(scope_path):
+                    with open(scope_path, "r") as f:
+                        if f.read().strip().lower() == "device":
+                            continue
+            except Exception:
+                pass
             ptype = ""
             try:
                 with open(os.path.join(node, "type"), "r") as f:
@@ -378,16 +439,19 @@ def get_power_source():
         return "UNKNOWN"
 
 
-def get_active_display_info():
+def get_active_display_info(cached_info=None, force_state_read=True):
     """
     Queries active DRM CRTC modes and connector DPMS states.
     Returns (max_clock_khz, max_refresh_hz, is_display_active).
+    When cached_info is provided and force_state_read is False, reuses the cached
+    mode/refresh unless DPMS transitioned Off -> On, avoiding per-second reads of
+    /sys/kernel/debug/dri/0/state (which acquire drm_modeset_lock_all in the kernel).
     """
     max_clock_khz = 0
     max_refresh_hz = 0
     display_active = False
 
-    # Check DPMS status across card0 connectors
+    # Check DPMS status across card0 connectors (lockless sysfs, ~0.3ms)
     for p in glob.glob("/sys/class/drm/card0-*/dpms"):
         try:
             with open(p, "r") as f:
@@ -396,6 +460,14 @@ def get_active_display_info():
                     break
         except Exception:
             pass
+
+    if (
+        not force_state_read
+        and cached_info is not None
+        and not (display_active and not cached_info[2])
+        and (not display_active or cached_info[0] > 0)
+    ):
+        return cached_info[0], cached_info[1], display_active
 
     # Query active CRTC modes from kernel DRM atomic state in debugfs.
     # IMPORTANT: Do NOT call os.open('/dev/dri/card0') in a polling loop!
@@ -676,8 +748,28 @@ def read_pid_ticks(pid_str):
 
 
 def get_monitored_app_ticks():
-    """Sums CPU user+sys ticks for browser and desktop rendering processes."""
+    """Sums CPU user+sys ticks for active DRM desktop/browser clients (falls back to /proc scan only if clients node unavailable)."""
     total_ticks = 0
+    if active_clients_path and os.path.exists(active_clients_path):
+        seen_pids = set()
+        try:
+            with open(active_clients_path, "r") as f:
+                lines = f.readlines()
+            for line in lines[1:]:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                comm, pid_str = parts[0], parts[1]
+                if pid_str in seen_pids or not pid_str.isdigit():
+                    continue
+                seen_pids.add(pid_str)
+                if comm in MONITORED_APPS or is_desktop_client(comm):
+                    t = read_pid_ticks(pid_str)
+                    if t is not None:
+                        total_ticks += t
+            return total_ticks
+        except Exception:
+            pass
     try:
         for pid_dir in glob.glob("/proc/[0-9]*"):
             try:
@@ -963,9 +1055,13 @@ def main():
     load_config()
     init_pcie_link_protection()
     battery_throttled = False
+    uevent_mon = UeventMonitor()
+    cached_power = get_power_source()
+    last_power_check = time.monotonic()
 
-    disp_clk, disp_ref, disp_active = get_active_display_info()
-    init_idle = get_effective_idle_state((disp_clk, disp_ref, disp_active))
+    disp_info = get_active_display_info(force_state_read=True)
+    disp_clk, disp_ref, disp_active = disp_info
+    init_idle = get_effective_idle_state(disp_info)
 
     print("================================================================================")
     print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.6.0)")
@@ -973,7 +1069,7 @@ def main():
     print(f" • Effective Floor:    {init_idle} (Display: {disp_clk/1000:.1f} MHz dot clk, {disp_ref} Hz)")
     print(f" • 120 Hz Floor Guard: {'Enabled (clamps to 07)' if config['DISPLAY_120HZ_FLOOR'] else 'Disabled'}")
     print(f" • Thermal Cap Limit:  {config['THROTTLE_TEMP']} °C (Hysteresis: {config['THROTTLE_HYST']} °C)")
-    print(f" • Battery Cap:        {'07 (P8) on DC' if config['BATTERY_CAP'] else 'disabled'} (Power: {get_power_source()})")
+    print(f" • Battery Cap:        {'07 (P8) on DC' if config['BATTERY_CAP'] else 'disabled'} (Power: {cached_power}, uevent={'on' if uevent_mon.active else 'poll'})")
     print(f" • Hold-Down Timers:   0f->07: {config['HOLD_0F_SECONDS']}s | 07->idle: {config['HOLD_07_SECONDS']}s")
     print(f" • Poll Interval:      {config['POLL_INTERVAL']} s")
     print(f" • App Profiles:       {len(app_profiles)} custom mappings loaded from {config['PROFILES_DIR']}")
@@ -999,14 +1095,17 @@ def main():
     while True:
         now = time.monotonic()
 
+        # Drain kernel uevents (power_supply / drm) to avoid per-second ACPI EC & drm_modeset_lock_all stalls
+        uevents = uevent_mon.poll_subsystems()
+
         # Verify PCIe config space integrity (auto-heal if link reset wiped BARs/MSI)
         check_and_heal_pcie_config()
 
         # Check for config file changes
         check_config_reload()
 
-        # Track display resolution & refresh rate
-        disp_info = get_active_display_info()
+        # Track display resolution & refresh rate (re-read dri/0/state only on drm uevent or DPMS Off->On)
+        disp_info = get_active_display_info(cached_info=disp_info, force_state_read=("drm" in uevents))
         effective_idle = get_effective_idle_state(disp_info)
 
         # Track hardware interrupt rate and PPWR hardware busyness (if kernel exposes sysfs)
@@ -1025,9 +1124,11 @@ def main():
                 print(f"[✓] Thermal threshold cleared: GPU temp {gpu_temp:.1f}°C <= {config['THROTTLE_TEMP'] - config['THROTTLE_HYST']}°C. Restoring full capability.")
                 sys.stdout.flush()
 
-        # 2. Power-source check (AC vs battery, matches proprietary 390.157:
-        #    cap to P8/07 on DC, allow P0/0f on AC)
-        power = get_power_source()
+        # 2. Power-source check (event-driven via power_supply uevent; avoids 100ms+ ACPI EC stall per tick)
+        if "power_supply" in uevents or (not uevent_mon.active and (now - last_power_check) >= 60.0):
+            cached_power = get_power_source()
+            last_power_check = now
+        power = cached_power
         on_battery = config["BATTERY_CAP"] and power == "BAT"
         if on_battery and not battery_throttled:
             battery_throttled = True

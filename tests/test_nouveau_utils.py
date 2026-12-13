@@ -299,6 +299,59 @@ class TestGovernorLogic(unittest.TestCase):
                 f.write("locked:0f\n")
             self.assertEqual(self.dyn.read_manual_lock(), "0f")
 
+    def test_uevent_power_scope_and_cached_display_state(self):
+        """Event-driven uevent parsing, peripheral Device battery filtering, and cached dri/0/state reads."""
+        # 1. Uevent subsystem parsing
+        self.assertEqual(
+            self.dyn.UeventMonitor.parse_uevent_subsystem(b"change@/devices/power_supply/ADP0\x00ACTION=change\x00SUBSYSTEM=power_supply\x00"),
+            "power_supply",
+        )
+        self.assertEqual(
+            self.dyn.UeventMonitor.parse_uevent_subsystem(b"change@/devices/drm/card0\x00SUBSYSTEM=drm\x00HOTPLUG=1\x00"),
+            "drm",
+        )
+        self.assertIsNone(self.dyn.UeventMonitor.parse_uevent_subsystem(b""))
+
+        # 2. Skip peripheral scope=Device batteries (e.g. DualSense/DualShock controller)
+        ps_dir = os.path.join(self.tmpdir, "power_supply")
+        ctrl_bat = os.path.join(ps_dir, "sony_controller_battery_00")
+        os.makedirs(ctrl_bat)
+        with open(os.path.join(ctrl_bat, "type"), "w") as f:
+            f.write("Battery\n")
+        with open(os.path.join(ctrl_bat, "scope"), "w") as f:
+            f.write("Device\n")
+        with open(os.path.join(ctrl_bat, "status"), "w") as f:
+            f.write("Discharging\n")
+        with mock.patch.object(self.dyn, "POWER_SUPPLY_BASE", ps_dir):
+            self.assertEqual(self.dyn.get_power_source(), "AC")
+
+        # 3. Cached display info skips reading /sys/kernel/debug/dri/0/state on steady-state ticks
+        dpms_file = os.path.join(self.tmpdir, "dpms")
+        with open(dpms_file, "w") as f:
+            f.write("On\n")
+        orig_open = open
+        state_reads = []
+
+        def spy_open(p, *a, **kw):
+            if isinstance(p, str) and p.endswith("/state"):
+                state_reads.append(p)
+            return orig_open(p, *a, **kw)
+
+        with mock.patch("glob.glob", return_value=[dpms_file]), \
+             mock.patch("builtins.open", side_effect=spy_open):
+            res = self.dyn.get_active_display_info(cached_info=(396360, 120, True), force_state_read=False)
+            self.assertEqual(res, (396360, 120, True))
+            self.assertEqual(state_reads, [])
+
+        # 4. Scoped get_monitored_app_ticks uses active_clients_path instead of scanning all /proc
+        clients_file = os.path.join(self.tmpdir, "clients")
+        with open(clients_file, "w") as f:
+            f.write(SAMPLE_CLIENTS)
+        with mock.patch.object(self.dyn, "active_clients_path", clients_file), \
+             mock.patch.object(self.dyn, "read_pid_ticks", side_effect=lambda pid: 100 if pid == "912" else 50), \
+             mock.patch("glob.glob", side_effect=AssertionError("must not scan all /proc when clients node exists")):
+            self.assertEqual(self.dyn.get_monitored_app_ticks(), 150)
+
 
 class TestNouveauCtrlParser(unittest.TestCase):
     """Tests nouveau-ctrl P-state parser and CLI execution."""
