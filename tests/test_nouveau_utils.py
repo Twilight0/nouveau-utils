@@ -690,6 +690,139 @@ class TestNouveauCtrlParser(unittest.TestCase):
             with open(pstate_snap, "r") as f:
                 self.assertIn("0f: core 590 MHz shader 1180 MHz memory 900 MHz AC DC *", f.read())
 
+    def test_cstep_range_parsing_in_ctrl_and_tui(self):
+        """Regression test (nouveau-dkms#60): cstep min-max ranges must parse max clock, not min."""
+        ctrl = load_script_module("ctrl_range", "nouveau-ctrl")
+        tui = load_script_module("tui_range", "nouveau-tui")
+        cstep_pstate = (
+            "07: core 270 MHz shader 540 MHz memory 405 MHz\n"
+            "0f: core 162-712 MHz shader 1250 MHz memory 324-1425 MHz AC DC *\n"
+            "AC: core 625 MHz shader 1250 MHz memory 324 MHz\n"
+        )
+        with mock.patch.object(ctrl, "read_privileged_file", return_value=cstep_pstate):
+            states, active_id, live = ctrl.get_pstates_data()
+        self.assertEqual(active_id, "0f")
+        self.assertEqual(states["0f"]["core"], 712)
+        self.assertEqual(states["0f"]["core_min"], 162)
+        self.assertEqual(states["0f"]["memory"], 1425)
+        self.assertEqual(states["0f"]["memory_min"], 324)
+        self.assertEqual(live["core"], 625)
+
+        with mock.patch.object(tui, "read_debugfs_file", return_value=cstep_pstate):
+            pstates, tui_active = tui.get_pstates()
+        self.assertEqual(tui_active, "0f")
+        p0f = [p for p in pstates if p["code"] == "0f"][0]
+        self.assertEqual(p0f["core"], 712)
+        self.assertEqual(p0f["mem"], 1425)
+
+    def test_optimus_d3cold_runtime_suspended_detection(self):
+        """Runtime-PM D3cold check must return True only when power/runtime_status == suspended."""
+        dynclockd = load_script_module("dyn_d3cold", "nouveau-dynclockd.py")
+        ctrl = load_script_module("ctrl_d3cold", "nouveau-ctrl")
+        with tempfile.TemporaryDirectory() as tmp:
+            pwr = os.path.join(tmp, "power")
+            os.makedirs(pwr)
+            st_file = os.path.join(pwr, "runtime_status")
+            with open(st_file, "w") as f:
+                f.write("suspended\n")
+            self.assertTrue(dynclockd.is_gpu_runtime_suspended(pci_dev_dir=tmp))
+            self.assertTrue(ctrl.is_gpu_runtime_suspended(sysfs_dir=tmp))
+
+            with open(st_file, "w") as f:
+                f.write("active\n")
+            self.assertFalse(dynclockd.is_gpu_runtime_suspended(pci_dev_dir=tmp))
+            self.assertFalse(ctrl.is_gpu_runtime_suspended(sysfs_dir=tmp))
+
+    def test_unprivileged_sysfs_clock_telemetry_parsing(self):
+        """Parses gpu_clock, gpu_clock_measured, gpu_pstate, gpu_busy_percent, gpu_busy_signals."""
+        ctrl = load_script_module("ctrl_sysfs_clk", "nouveau-ctrl")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "power"))
+            with open(os.path.join(tmp, "power", "runtime_status"), "w") as f:
+                f.write("active\n")
+            with open(os.path.join(tmp, "gpu_clock"), "w") as f:
+                f.write("gpc:590000 mem:900000\n")
+            with open(os.path.join(tmp, "gpu_clock_measured"), "w") as f:
+                f.write("gpc:589500 mem:900000\n")
+            with open(os.path.join(tmp, "gpu_pstate"), "w") as f:
+                f.write("0f\n")
+            with open(os.path.join(tmp, "gpu_busy_percent"), "w") as f:
+                f.write("42\n")
+            with open(os.path.join(tmp, "gpu_busy_signals"), "w") as f:
+                f.write("signals:0000000f gr:00000001 fb:00000002 vdec:00000004 ce:00000008\n")
+
+            tel = ctrl.get_sysfs_clock_telemetry(sysfs_dir=tmp)
+            self.assertFalse(tel["runtime_suspended"])
+            self.assertEqual(tel["clock"], {"gpc": 590, "mem": 900})
+            self.assertEqual(tel["clock_measured"], {"gpc": 589, "mem": 900})
+            self.assertEqual(tel["pstate"], "0f")
+            self.assertEqual(tel["busy_percent"], 42)
+            self.assertIn("signals:0000000f", tel["busy_signals"])
+
+            # Suspended GPU must short-circuit without reading clock nodes
+            with open(os.path.join(tmp, "power", "runtime_status"), "w") as f:
+                f.write("suspended\n")
+            tel_susp = ctrl.get_sysfs_clock_telemetry(sysfs_dir=tmp)
+            self.assertTrue(tel_susp["runtime_suspended"])
+            self.assertNotIn("clock", tel_susp)
+
+    def test_persistent_locked_state_config_and_override(self):
+        """LOCKED_STATE in config acts as boot default lock; explicit 'auto' in MODE_PATH overrides."""
+        dynclockd = load_script_module("dyn_persist", "nouveau-dynclockd.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = os.path.join(tmp, "nouveau-dynclockd.conf")
+            mode_file = os.path.join(tmp, "mode")
+            with open(cfg_file, "w") as f:
+                f.write("LOCKED_STATE=0f\n")
+
+            orig_cfg_path = dynclockd.CONFIG_PATH
+            orig_mode_path = dynclockd.MODE_PATH
+            orig_cfg = dict(dynclockd.config)
+            try:
+                dynclockd.CONFIG_PATH = cfg_file
+                dynclockd.MODE_PATH = mode_file
+                dynclockd.load_config()
+                self.assertEqual(dynclockd.config["LOCKED_STATE"], "0f")
+                # MODE_PATH absent -> falls back to LOCKED_STATE
+                self.assertEqual(dynclockd.read_manual_lock(), "0f")
+                # Explicit 'auto' in MODE_PATH overrides LOCKED_STATE for current session
+                with open(mode_file, "w") as f:
+                    f.write("auto\n")
+                self.assertIsNone(dynclockd.read_manual_lock())
+            finally:
+                dynclockd.CONFIG_PATH = orig_cfg_path
+                dynclockd.MODE_PATH = orig_mode_path
+                dynclockd.config = orig_cfg
+
+    def test_kernel_dynclk_gov_coexistence_detection(self):
+        """Detects NvDynClkGov via module config parameter and Maxwell 1 PCI device ID default."""
+        dynclockd = load_script_module("dyn_kgov", "nouveau-dynclockd.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            param_file = os.path.join(tmp, "config")
+            pci_dir = os.path.join(tmp, "pci")
+            os.makedirs(pci_dir)
+            with open(os.path.join(pci_dir, "device"), "w") as f:
+                f.write("0x0dcd\n")  # Fermi GF106M
+
+            with open(param_file, "w") as f:
+                f.write("NvFermiMemReclock=true\n")
+            self.assertFalse(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
+
+            with open(param_file, "w") as f:
+                f.write("NvFermiMemReclock=true,NvDynClkGov=true\n")
+            self.assertTrue(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
+
+            # Maxwell 1 (GM107/GM108) defaults to NvDynClkGov=true unless explicitly disabled
+            with open(os.path.join(pci_dir, "device"), "w") as f:
+                f.write("0x139b\n")
+            with open(param_file, "w") as f:
+                f.write("NvFermiMemReclock=true\n")
+            self.assertTrue(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
+
+            with open(param_file, "w") as f:
+                f.write("NvDynClkGov=false\n")
+            self.assertFalse(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

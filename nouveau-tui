@@ -234,13 +234,13 @@ def get_pstates():
             rest = parts[1].strip()
             is_active = ("*" in rest)
             
-            core_m = re.search(r'core\s+(\d+)', rest)
-            shader_m = re.search(r'shader\s+(\d+)', rest)
-            mem_m = re.search(r'memory\s+(\d+)', rest)
+            core_m = re.search(r'core\s+(?:(\d+)-)?(\d+)', rest)
+            shader_m = re.search(r'shader\s+(?:(\d+)-)?(\d+)', rest)
+            mem_m = re.search(r'memory\s+(?:(\d+)-)?(\d+)', rest)
 
-            core_clk = int(core_m.group(1)) if core_m else 0
-            shader_clk = int(shader_m.group(1)) if shader_m else 0
-            mem_clk = int(mem_m.group(1)) if mem_m else 0
+            core_clk = int(core_m.group(2)) if core_m else 0
+            shader_clk = int(shader_m.group(2)) if shader_m else 0
+            mem_clk = int(mem_m.group(2)) if mem_m else 0
 
             desc = PSTATE_DESCRIPTIONS.get(code, "Custom Performance State")
             if is_active:
@@ -263,6 +263,18 @@ def _read_sysfs(path):
     except Exception:
         return None
 
+def _is_gpu_runtime_suspended():
+    """Returns True if the Nouveau PCI device is in runtime-PM D3cold/suspended state."""
+    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
+        try:
+            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
+                st = _read_sysfs(os.path.join(os.path.dirname(drv_link), "power", "runtime_status"))
+                return bool(st and st.strip().lower() == "suspended")
+        except OSError:
+            continue
+    return False
+
+
 def get_telemetry(include_smm=False):
     temp_str = "N/A"
     temp_val = None
@@ -271,12 +283,16 @@ def get_telemetry(include_smm=False):
     pcie_str = "N/A"
     throttle_temp = 80
 
-    gpu_hwmons = glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*/")
-    if not gpu_hwmons:
-        for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
-            if _read_sysfs(os.path.join(p, "name")) == "nouveau":
-                gpu_hwmons = [p]
-                break
+    if _is_gpu_runtime_suspended():
+        temp_str = "Suspended (D3cold)"
+        gpu_hwmons = []
+    else:
+        gpu_hwmons = glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*/")
+        if not gpu_hwmons:
+            for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
+                if _read_sysfs(os.path.join(p, "name")) == "nouveau":
+                    gpu_hwmons = [p]
+                    break
 
     for hwmon in gpu_hwmons:
         raw_temp = _read_sysfs(os.path.join(hwmon, "temp1_input"))

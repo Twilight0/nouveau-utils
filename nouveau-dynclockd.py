@@ -140,6 +140,7 @@ DEFAULT_CONFIG = {
     "ALLOW_OC_10": False,
     "INTERRUPT_THRESHOLD": 1000,
     "PROFILES_DIR": "/etc/nouveau-dynclockd.d",
+    "LOCKED_STATE": "",
 }
 
 config = dict(DEFAULT_CONFIG)
@@ -256,6 +257,12 @@ def load_config():
                             new_cfg[k] = v.lower() not in ("0", "false", "no", "off")
                         elif k == "PROFILES_DIR":
                             new_cfg[k] = v
+                        elif k == "LOCKED_STATE":
+                            lv = v.lower()
+                            if lv in ("03", "07", "08", "0a", "0f", "10"):
+                                new_cfg[k] = lv
+                            elif lv in ("", "auto", "none", "off"):
+                                new_cfg[k] = ""
         except Exception as e:
             print(f"Warning: Could not read {CONFIG_PATH}: {e}", file=sys.stderr)
     config = new_cfg
@@ -658,6 +665,82 @@ def get_effective_idle_state(display_info=None):
 
 
 sysfs_telemetry_dir = None
+nouveau_pci_dev_dir = None
+
+# Maxwell 1 (GM107/GM108) PCI device IDs where nouveau-dkms 0043 enables NvDynClkGov by default
+MAXWELL1_PCI_DEVID_MIN = 0x1340
+MAXWELL1_PCI_DEVID_MAX = 0x13FF
+
+
+def find_nouveau_pci_dir():
+    """Finds /sys/class/drm/card*/device bound to the nouveau driver without waking the GPU."""
+    global nouveau_pci_dev_dir
+    if nouveau_pci_dev_dir and os.path.isdir(nouveau_pci_dev_dir):
+        return nouveau_pci_dev_dir
+    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
+        try:
+            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
+                nouveau_pci_dev_dir = os.path.dirname(drv_link)
+                return nouveau_pci_dev_dir
+        except OSError:
+            continue
+    return None
+
+
+def is_gpu_runtime_suspended(pci_dev_dir=None):
+    """
+    Returns True if the Nouveau PCI device is in runtime-PM D3cold/suspended state.
+    Reading power/runtime_status never wakes a runtime-suspended Optimus dGPU.
+    """
+    d = pci_dev_dir if pci_dev_dir is not None else find_nouveau_pci_dir()
+    if not d:
+        return False
+    status_path = os.path.join(d, "power", "runtime_status")
+    try:
+        with open(status_path, "r") as f:
+            return f.read().strip().lower() == "suspended"
+    except OSError:
+        return False
+
+
+def is_kernel_dynclk_gov_active(config_param_path="/sys/module/nouveau/parameters/config", pci_dev_dir=None):
+    """
+    Detects whether nouveau-dkms's in-kernel dynamic clock governor (NvDynClkGov, patch 0043)
+    is active so nouveau-dynclockd yields automatic P-state writes and runs in telemetry-only
+    coexistence mode.
+    """
+    explicit = None
+    try:
+        if os.path.exists(config_param_path):
+            with open(config_param_path, "r") as f:
+                raw = f.read().strip()
+            for tok in raw.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k.strip().lower() == "nvdynclkgov":
+                        explicit = v.strip().lower() not in ("0", "false", "no", "off")
+                elif tok.lower() == "nvdynclkgov":
+                    explicit = True
+    except OSError:
+        pass
+
+    if explicit is not None:
+        return explicit
+
+    # On Maxwell 1 (GM107/GM108), nouveau-dkms 0043 enables NvDynClkGov by default
+    d = pci_dev_dir if pci_dev_dir is not None else find_nouveau_pci_dir()
+    if d:
+        try:
+            with open(os.path.join(d, "device"), "r") as f:
+                dev_id = int(f.read().strip(), 16)
+            if MAXWELL1_PCI_DEVID_MIN <= dev_id <= MAXWELL1_PCI_DEVID_MAX:
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
 
 
 def find_sysfs_telemetry_dir():
@@ -863,7 +946,9 @@ def detect_dedicated_3d_client(irq_rate=0.0, power="AC"):
 
 
 def read_manual_lock():
-    """Reads /run/nouveau/mode for manual lock state ('locked:<pstate>' or 'auto')."""
+    """Reads /run/nouveau/mode for manual lock state ('locked:<pstate>' or 'auto').
+    Falls back to persistent LOCKED_STATE in /etc/nouveau-dynclockd.conf if MODE_PATH is absent.
+    """
     try:
         if os.path.exists(MODE_PATH):
             with open(MODE_PATH, "r") as f:
@@ -876,6 +961,9 @@ def read_manual_lock():
                 return None
     except Exception:
         pass
+    locked_cfg = config.get("LOCKED_STATE", "")
+    if locked_cfg in ("03", "07", "08", "0a", "0f", "10"):
+        return locked_cfg
     return None
 
 
@@ -938,10 +1026,11 @@ def read_pstate_vram():
     return None, None
 
 
-def publish_runtime_telemetry(status_dict):
+def publish_runtime_telemetry(status_dict, runtime_suspended=False):
     """
     Publishes world-readable snapshots of debugfs pstate, clients, vram, and governor status
     into /run/nouveau/ so unprivileged CLI/TUI tools never freeze or block on sudo.
+    When runtime_suspended=True (Optimus D3cold), debugfs reads are skipped to avoid waking the dGPU.
     """
     try:
         os.makedirs(SNAPSHOT_DIR, mode=0o755, exist_ok=True)
@@ -950,8 +1039,8 @@ def publish_runtime_telemetry(status_dict):
         except Exception:
             pass
 
-        # 1. Mirror pstate
-        if active_pstate_path and os.path.exists(active_pstate_path):
+        # 1. Mirror pstate (skip when D3cold suspended)
+        if not runtime_suspended and active_pstate_path and os.path.exists(active_pstate_path):
             try:
                 with open(active_pstate_path, "r") as src:
                     content = src.read()
@@ -963,8 +1052,8 @@ def publish_runtime_telemetry(status_dict):
             except Exception:
                 pass
 
-        # 2. Mirror clients
-        if active_clients_path and os.path.exists(active_clients_path):
+        # 2. Mirror clients (skip when D3cold suspended)
+        if not runtime_suspended and active_clients_path and os.path.exists(active_clients_path):
             try:
                 with open(active_clients_path, "r") as src:
                     content = src.read()
@@ -979,8 +1068,9 @@ def publish_runtime_telemetry(status_dict):
         # 3. Mode file permissions (ensure world-writable so non-root can lock/unlock)
         if not os.path.exists(MODE_PATH):
             try:
+                initial_mode = f"locked:{config['LOCKED_STATE']}\n" if config.get("LOCKED_STATE") else "auto\n"
                 with open(MODE_PATH, "w") as f:
-                    f.write("auto\n")
+                    f.write(initial_mode)
                 os.chmod(MODE_PATH, 0o666)
             except Exception:
                 pass
@@ -990,24 +1080,25 @@ def publish_runtime_telemetry(status_dict):
             except Exception:
                 pass
 
-        # 4. VRAM snapshot
-        used, total, source = None, None, None
-        pused, ptotal = read_pstate_vram()
-        if pused is not None:
-            used, total, source = pused, ptotal, "pstate"
-        else:
-            gu = read_gpuva_mapped_mib()
-            if gu is not None:
-                used, source = gu, "gpuva"
-        if used is not None:
-            tmp = VRAM_SNAPSHOT + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(f"used_mib={used:.1f}\n")
-                if total is not None:
-                    f.write(f"total_mib={total}\n")
-                f.write(f"source={source}\nupdated={int(time.time())}\n")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, VRAM_SNAPSHOT)
+        # 4. VRAM snapshot (skip when D3cold suspended)
+        if not runtime_suspended:
+            used, total, source = None, None, None
+            pused, ptotal = read_pstate_vram()
+            if pused is not None:
+                used, total, source = pused, ptotal, "pstate"
+            else:
+                gu = read_gpuva_mapped_mib()
+                if gu is not None:
+                    used, source = gu, "gpuva"
+            if used is not None:
+                tmp = VRAM_SNAPSHOT + ".tmp"
+                with open(tmp, "w") as f:
+                    f.write(f"used_mib={used:.1f}\n")
+                    if total is not None:
+                        f.write(f"total_mib={total}\n")
+                    f.write(f"source={source}\nupdated={int(time.time())}\n")
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, VRAM_SNAPSHOT)
 
         # 5. Status file
         tmp = STATUS_SNAPSHOT + ".tmp"
@@ -1080,10 +1171,28 @@ def main():
         print("Error: pstate node did not appear within 15s. Nouveau driver not loaded or debugfs not mounted?", file=sys.stderr)
         sys.exit(1)
 
-    # Force initial idle floor immediately at boot/startup
-    print(f"[*] Initializing GPU to low-power state: {init_idle}...")
-    sys.stdout.flush()
-    set_pstate(init_idle, "initial boot idle")
+    kernel_gov_active = is_kernel_dynclk_gov_active()
+    if kernel_gov_active:
+        print("[i] In-kernel NvDynClkGov detected: running in telemetry-only coexistence mode (auto P-state writes yielded to kernel).")
+        sys.stdout.flush()
+
+    # Seed /run/nouveau/mode from persistent LOCKED_STATE if configured
+    if config.get("LOCKED_STATE") and not os.path.exists(MODE_PATH):
+        try:
+            os.makedirs(SNAPSHOT_DIR, mode=0o755, exist_ok=True)
+            with open(MODE_PATH, "w") as f:
+                f.write(f"locked:{config['LOCKED_STATE']}\n")
+            os.chmod(MODE_PATH, 0o666)
+            print(f"[*] Restored persistent manual lock from config: LOCKED_STATE={config['LOCKED_STATE']}")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    # Force initial idle floor immediately at boot/startup (unless kernel governor owns auto scaling or GPU is D3cold)
+    if not kernel_gov_active and not is_gpu_runtime_suspended() and not read_manual_lock():
+        print(f"[*] Initializing GPU to low-power state: {init_idle}...")
+        sys.stdout.flush()
+        set_pstate(init_idle, "initial boot idle")
 
     prev_app_ticks = get_monitored_app_ticks()
     confirm_3d_polls = 0
@@ -1098,11 +1207,27 @@ def main():
         # Drain kernel uevents (power_supply / drm) to avoid per-second ACPI EC & drm_modeset_lock_all stalls
         uevents = uevent_mon.poll_subsystems()
 
-        # Verify PCIe config space integrity (auto-heal if link reset wiped BARs/MSI)
-        check_and_heal_pcie_config()
-
         # Check for config file changes
         check_config_reload()
+
+        # Optimus Runtime-PM (D3cold) safety: never poll debugfs/hwmon/PCIe while dGPU is suspended
+        mode_mtime_ns = get_mode_mtime_ns()
+        if is_gpu_runtime_suspended():
+            status_dict = {
+                "mode": "suspended",
+                "mode_mtime_ns": mode_mtime_ns,
+                "runtime_suspended": "true",
+                "kernel_dynclk_gov": str(kernel_gov_active).lower(),
+                "active_pstate": "D3cold",
+                "target_pstate": "D3cold",
+                "power_source": cached_power,
+            }
+            publish_runtime_telemetry(status_dict, runtime_suspended=True)
+            sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)
+            continue
+
+        # Verify PCIe config space integrity (auto-heal if link reset wiped BARs/MSI)
+        check_and_heal_pcie_config()
 
         # Track display resolution & refresh rate (re-read dri/0/state only on drm uevent or DPMS Off->On)
         disp_info = get_active_display_info(cached_info=disp_info, force_state_read=("drm" in uevents))
@@ -1139,8 +1264,7 @@ def main():
             print("[✓] AC power restored: full capability unlocked (PCIe Gen2 5.0 GT/s).")
             sys.stdout.flush()
 
-        # 3. Check manual lock override (/run/nouveau/mode)
-        mode_mtime_ns = get_mode_mtime_ns()
+        # 3. Check manual lock override (/run/nouveau/mode or persistent LOCKED_STATE)
         manual_state = read_manual_lock()
         if manual_state:
             capped = thermal_throttled or battery_throttled
@@ -1153,8 +1277,35 @@ def main():
             status_dict = {
                 "mode": f"locked:{manual_state}",
                 "mode_mtime_ns": mode_mtime_ns,
+                "runtime_suspended": "false",
+                "kernel_dynclk_gov": str(kernel_gov_active).lower(),
                 "active_pstate": current_hardware_state or target_state,
                 "target_pstate": target_state,
+                "idle_floor": effective_idle,
+                "display_clock_khz": disp_info[0],
+                "display_refresh_hz": disp_info[1],
+                "gpu_temp": f"{gpu_temp:.1f}" if gpu_temp else "N/A",
+                "thermal_throttled": str(thermal_throttled).lower(),
+                "power_source": power,
+                "battery_throttled": str(battery_throttled).lower(),
+                "interrupts_per_sec": f"{irq_rate:.1f}",
+                "gpu_busy_percent": hw_peak if hw_peak is not None else "N/A",
+                "gpu_busy_detail": hw_detail if hw_detail else {},
+            }
+            publish_runtime_telemetry(status_dict)
+            sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)
+            continue
+
+        # 3b. Coexistence with in-kernel NvDynClkGov: publish telemetry without fighting kernel P-state writes
+        if kernel_gov_active:
+            current_hardware_state = get_current_pstate()
+            status_dict = {
+                "mode": "kernel_gov",
+                "mode_mtime_ns": mode_mtime_ns,
+                "runtime_suspended": "false",
+                "kernel_dynclk_gov": "true",
+                "active_pstate": current_hardware_state or "auto",
+                "target_pstate": current_hardware_state or "auto",
                 "idle_floor": effective_idle,
                 "display_clock_khz": disp_info[0],
                 "display_refresh_hz": disp_info[1],

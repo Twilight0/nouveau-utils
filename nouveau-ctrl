@@ -315,6 +315,73 @@ def set_auto_recover_enabled(enabled, conf_path=None):
         except Exception:
             return False
 
+def find_nouveau_sysfs_dir():
+    """Finds /sys/class/drm/card*/device bound to the nouveau driver without waking the GPU."""
+    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
+        try:
+            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
+                return os.path.dirname(drv_link)
+        except OSError:
+            continue
+    return None
+
+
+def is_gpu_runtime_suspended(sysfs_dir=None):
+    """Returns True if the Nouveau PCI device is in runtime-PM D3cold/suspended state."""
+    d = sysfs_dir if sysfs_dir is not None else find_nouveau_sysfs_dir()
+    if not d:
+        return False
+    status = read_sysfs(os.path.join(d, "power", "runtime_status"))
+    return bool(status and status.strip().lower() == "suspended")
+
+
+def parse_clock_kv(raw):
+    """Parses 'gpc:<kHz> mem:<kHz>' from nouveau-dkms 0039 sysfs nodes into MHz dict."""
+    if not raw:
+        return None
+    out = {}
+    for tok in raw.strip().split():
+        if ":" in tok:
+            k, v = tok.split(":", 1)
+            try:
+                khz = int(v)
+                out[k] = khz // 1000 if khz >= 10000 else khz
+            except ValueError:
+                pass
+    return out if out else None
+
+
+def get_sysfs_clock_telemetry(sysfs_dir=None):
+    """
+    Reads unprivileged nouveau-dkms sysfs telemetry (patches 0006 + 0039):
+    gpu_clock, gpu_clock_measured, gpu_pstate, gpu_busy_percent, gpu_busy_signals.
+    Skips reads when the dGPU is runtime-suspended (Optimus D3cold).
+    """
+    d = sysfs_dir if sysfs_dir is not None else find_nouveau_sysfs_dir()
+    if not d:
+        return {}
+    if is_gpu_runtime_suspended(d):
+        return {"runtime_suspended": True}
+
+    data = {"runtime_suspended": False}
+    clk = parse_clock_kv(read_sysfs(os.path.join(d, "gpu_clock")))
+    if clk:
+        data["clock"] = clk
+    meas = parse_clock_kv(read_sysfs(os.path.join(d, "gpu_clock_measured")))
+    if meas:
+        data["clock_measured"] = meas
+    pst = read_sysfs(os.path.join(d, "gpu_pstate"))
+    if pst:
+        data["pstate"] = pst.strip().lower()
+    busy = read_sysfs(os.path.join(d, "gpu_busy_percent"))
+    if busy and busy.strip().isdigit():
+        data["busy_percent"] = int(busy.strip())
+    sigs = read_sysfs(os.path.join(d, "gpu_busy_signals"))
+    if sigs:
+        data["busy_signals"] = sigs.strip()
+    return data
+
+
 def get_pstates_data(bypass_snapshot=False):
     raw = read_privileged_file(PSTATE_CANDIDATES, bypass_snapshot=bypass_snapshot)
     if not raw:
@@ -330,29 +397,38 @@ def get_pstates_data(bypass_snapshot=False):
             continue
 
         # Check for live operating clock line (e.g., "AC: core 202 MHz memory 324 MHz")
-        if line_str.startswith("AC:") or line_str.startswith("DC:") or line_str.startswith("none:"):
-            m_live = re.match(r"(?:AC|DC|none):\s*core\s+(\d+)\s*MHz(?:\s*shader\s+(\d+)\s*MHz)?\s*memory\s+(\d+)\s*MHz", line_str)
+        if line_str.startswith("AC:") or line_str.startswith("DC:") or line_str.startswith("none:") or line_str.startswith("--:"):
+            m_live = re.match(
+                r"(?:AC|DC|none|--):\s*core\s+(?:(\d+)-)?(\d+)\s*MHz(?:\s*shader\s+(?:(\d+)-)?(\d+)\s*MHz)?\s*memory\s+(?:(\d+)-)?(\d+)\s*MHz",
+                line_str,
+            )
             if m_live:
-                core = int(m_live.group(1))
-                shader = int(m_live.group(2)) if m_live.group(2) else core * 2
-                mem = int(m_live.group(3))
+                core = int(m_live.group(2))
+                shader = int(m_live.group(4)) if m_live.group(4) else core * 2
+                mem = int(m_live.group(6))
                 live_clock = {"core": core, "shader": shader, "memory": mem, "raw": line_str}
             continue
 
-        # Match performance state entries: "07: core 202 MHz [shader 405 MHz] memory 324 MHz [AC DC *]"
-        m_state = re.match(r"(\w+):\s*core\s+(\d+)\s*MHz(?:\s*shader\s+(\d+)\s*MHz)?\s*memory\s+(\d+)\s*MHz(.*)", line_str)
+        # Match performance state entries including cstep min-max ranges:
+        # "0f: core 162-712 MHz [shader 1250 MHz] memory 324 MHz [AC DC *]"
+        m_state = re.match(
+            r"(\w+):\s*core\s+(?:(\d+)-)?(\d+)\s*MHz(?:\s*shader\s+(?:(\d+)-)?(\d+)\s*MHz)?\s*memory\s+(?:(\d+)-)?(\d+)\s*MHz(.*)",
+            line_str,
+        )
         if m_state:
             st_id = m_state.group(1)
-            core = int(m_state.group(2))
-            shader = int(m_state.group(3)) if m_state.group(3) else core * 2
-            mem = int(m_state.group(4))
-            flags = m_state.group(5).strip() if m_state.group(5) else ""
-            
+            core_min = int(m_state.group(2)) if m_state.group(2) else None
+            core = int(m_state.group(3))
+            shader = int(m_state.group(5)) if m_state.group(5) else core * 2
+            mem_min = int(m_state.group(6)) if m_state.group(6) else None
+            mem = int(m_state.group(7))
+            flags = m_state.group(8).strip() if m_state.group(8) else ""
+
             is_active = "*" in flags
             if is_active:
                 active_state_id = st_id
 
-            states[st_id] = {
+            entry = {
                 "id": st_id,
                 "core": core,
                 "shader": shader,
@@ -361,6 +437,11 @@ def get_pstates_data(bypass_snapshot=False):
                 "active": is_active,
                 "label": PSTATE_LABELS.get(st_id, "Performance Level"),
             }
+            if core_min is not None:
+                entry["core_min"] = core_min
+            if mem_min is not None:
+                entry["memory_min"] = mem_min
+            states[st_id] = entry
 
     if not active_state_id and live_clock:
         for st_id, s in states.items():
@@ -372,6 +453,8 @@ def get_pstates_data(bypass_snapshot=False):
     return states, active_state_id, live_clock
 
 def get_hwmon_data(include_smm=False):
+    if is_gpu_runtime_suspended():
+        return {"runtime_suspended": True}
     base_dirs = glob.glob(HWMON_GLOB)
     if not base_dirs:
         for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
@@ -662,6 +745,7 @@ def cmd_status(args, watch_history=None):
     bypass = getattr(args, "_bypass_snapshot", False)
     include_smm = getattr(args, "smm_fan", False)
     with ThreadPoolExecutor(max_workers=6) as pool:
+        f_sysfs_clk = pool.submit(get_sysfs_clock_telemetry)
         f_pstates = pool.submit(get_pstates_data, bypass_snapshot=bypass)
         f_hw = pool.submit(get_hwmon_data, include_smm=include_smm)
         f_daemon = pool.submit(get_daemon_status)
@@ -672,7 +756,9 @@ def cmd_status(args, watch_history=None):
         f_vram = pool.submit(get_vram_data)
         f_throttle = pool.submit(get_config_throttle_temp)
         f_busy = pool.submit(get_snapshot_field, "gpu_busy_percent")
+        f_kgov = pool.submit(get_snapshot_field, "kernel_dynclk_gov")
 
+        sysfs_clk = f_sysfs_clk.result()
         states, active_id, live = f_pstates.result()
         hw = f_hw.result()
         daemon = f_daemon.result()
@@ -683,15 +769,32 @@ def cmd_status(args, watch_history=None):
         vram = f_vram.result()
         throttle_temp = f_throttle.result()
         busy_raw = f_busy.result()
+        kgov_raw = f_kgov.result()
+
+    runtime_suspended = sysfs_clk.get("runtime_suspended") or hw.get("runtime_suspended")
+    if not active_id and sysfs_clk.get("pstate"):
+        active_id = sysfs_clk["pstate"]
 
     print("================================================================================")
     print(" 🎮 Nouveau Fermi GPU Status & Reclocking Control")
     print("================================================================================")
 
-    # Active clock & hardware state
-    if live:
+    # Active clock & hardware state (prefers debugfs live, falls back to unprivileged sysfs gpu_clock)
+    if runtime_suspended:
+        print(" • Active Clocks:  Suspended (D3cold — Optimus runtime PM active)")
+    elif live:
         active_desc = f"P-State [{active_id}]" if active_id else "Dynamic State"
-        print(f" • Active Clocks:  Core: {live['core']} MHz  |  Shader: {live['shader']} MHz  |  Memory: {live['memory']} MHz ({active_desc})")
+        meas_note = ""
+        meas = sysfs_clk.get("clock_measured")
+        if meas and "gpc" in meas and abs(meas["gpc"] - live["core"]) >= 5:
+            meas_note = f"  [PLL: {meas['gpc']}/{meas.get('mem', live['memory'])} MHz]"
+        print(f" • Active Clocks:  Core: {live['core']} MHz  |  Shader: {live['shader']} MHz  |  Memory: {live['memory']} MHz ({active_desc}){meas_note}")
+    elif sysfs_clk.get("clock"):
+        sc = sysfs_clk["clock"]
+        core_m = sc.get("gpc", 0)
+        mem_m = sc.get("mem", 0)
+        active_desc = f"P-State [{active_id}] via sysfs" if active_id else "via sysfs"
+        print(f" • Active Clocks:  Core: {core_m} MHz  |  Shader: {core_m * 2} MHz  |  Memory: {mem_m} MHz ({active_desc})")
     elif active_id and active_id in states:
         s = states[active_id]
         print(f" • Active Clocks:  Core: {s['core']} MHz  |  Shader: {s['shader']} MHz  |  Memory: {s['memory']} MHz (P-State [{active_id}])")
@@ -730,7 +833,12 @@ def cmd_status(args, watch_history=None):
     else:
         pcie_str = "N/A"
 
-    daemon_str = f"\033[32mActive (running)\033[0m" if daemon == "active" else f"\033[33m{daemon}\033[0m"
+    if daemon == "active" and kgov_raw == "true":
+        daemon_str = "\033[36mActive (coexistence with kernel NvDynClkGov)\033[0m"
+    elif daemon == "active":
+        daemon_str = "\033[32mActive (running)\033[0m"
+    else:
+        daemon_str = f"\033[33m{daemon}\033[0m"
     recover_str = "\033[33;1mEnabled (Dev — reloads on WEDGED=rebind)\033[0m" if recover_enabled else "\033[2mDisabled (Default)\033[0m"
 
     power_str = {
@@ -742,7 +850,9 @@ def cmd_status(args, watch_history=None):
         pcie_str += " [Battery 07 cap]"
 
     watts = estimate_power_watts(active_id)
-    busy_val = float(busy_raw) if busy_raw and busy_raw.replace(".", "", 1).isdigit() else None
+    busy_val = float(busy_raw) if busy_raw and busy_raw.replace(".", "", 1).isdigit() else (
+        float(sysfs_clk["busy_percent"]) if "busy_percent" in sysfs_clk else None
+    )
     if watts is not None:
         power_est_str = f"~{watts:.1f} W (P-State {active_id})"
         if busy_val is not None:
@@ -765,6 +875,8 @@ def cmd_status(args, watch_history=None):
     print(f" • VRAM Usage:     {vram_str}")
     print(f" • Power Source:   {power_str}")
     print(f" • Dynamic Daemon: nouveau-dynclockd ({daemon_str})")
+    if sysfs_clk.get("busy_signals"):
+        print(f" • PPWR Signals:   {sysfs_clk['busy_signals']}")
     print(f" • Auto-Recover:   {recover_str}")
 
     if watch_history is not None:
@@ -824,6 +936,7 @@ def cmd_status(args, watch_history=None):
 
 def cmd_set(args):
     target = args.state
+    persist = getattr(args, "persist", False)
     mode_path = "/run/nouveau/mode"
     pstate_snap = "/run/nouveau/pstate"
     res = subprocess.run(["systemctl", "is-active", "nouveau-dynclockd.service"], capture_output=True, text=True)
@@ -831,6 +944,9 @@ def cmd_set(args):
 
     if target == "auto":
         print("[*] Setting dynamic governor mode to AUTO...")
+        if persist:
+            update_conf_keys({"LOCKED_STATE": ""})
+            print(f"[✓] Cleared persistent LOCKED_STATE in {CONFIG_PATH}.")
         if not daemon_active:
             subprocess.run(["sudo", "systemctl", "restart", "nouveau-dynclockd.service"])
             daemon_active = True
@@ -855,6 +971,10 @@ def cmd_set(args):
     if target not in ("03", "07", "08", "0a", "0f", "10", "AC"):
         print(f"[!] Invalid state '{target}'. Valid states: 03 (idle), 07 (2D desktop), 0f (3D performance), 10 (OC), auto", file=sys.stderr)
         sys.exit(1)
+
+    if persist:
+        update_conf_keys({"LOCKED_STATE": target.lower()})
+        print(f"[✓] Persisted LOCKED_STATE={target.lower()} in {CONFIG_PATH} (survives reboot).")
 
     print(f"[*] Coordinating with governor to lock GPU clock to '{target}' with thermal protection...")
     if not daemon_active:
@@ -1086,6 +1206,7 @@ Examples:
 
     s2 = sub.add_parser("set", help="Set GPU clock state (03, 07, 0f, 10, auto)")
     s2.add_argument("state", help="Target state: 03 (idle), 07 (2D), 0f (3D), 10 (OC), or auto")
+    s2.add_argument("--persist", action="store_true", help="Persist LOCKED_STATE in /etc/nouveau-dynclockd.conf across reboots (or clear it with 'auto --persist')")
     s2.add_argument("--smm-fan", action="store_true", help="Poll BIOS/SMM platform fan sensors when printing status")
     s2.set_defaults(func=cmd_set)
 
