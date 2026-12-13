@@ -78,11 +78,36 @@ def read_debugfs_file(path):
     if "pstate" in path and os.path.exists(PSTATE_SNAPSHOT):
         try:
             if os.path.exists(MODE_PATH):
-                mode_mt = os.path.getmtime(MODE_PATH)
-                for _ in range(15):
-                    if os.path.getmtime(PSTATE_SNAPSHOT) >= mode_mt:
-                        break
-                    time.sleep(0.01)
+                mode_st = os.stat(MODE_PATH)
+                mode_mt_ns = mode_st.st_mtime_ns
+                expected_mode = None
+                try:
+                    with open(MODE_PATH, "r") as mf:
+                        expected_mode = mf.read().strip().lower() or None
+                except OSError:
+                    pass
+                if (time.time() - mode_st.st_mtime) < 10.0:
+                    for _ in range(25):
+                        status_mode = None
+                        ack_ns = None
+                        if os.path.exists(STATUS_SNAPSHOT):
+                            try:
+                                with open(STATUS_SNAPSHOT, "r") as sf:
+                                    for sline in sf:
+                                        if sline.startswith("mode="):
+                                            status_mode = sline.split("=", 1)[1].strip().lower()
+                                        elif sline.startswith("mode_mtime_ns="):
+                                            ack_ns = int(sline.split("=", 1)[1].strip())
+                            except Exception:
+                                pass
+                        if ack_ns is not None:
+                            if ack_ns >= mode_mt_ns and (not expected_mode or status_mode == expected_mode):
+                                break
+                        elif os.stat(PSTATE_SNAPSHOT).st_mtime_ns >= mode_mt_ns and (
+                            not expected_mode or not status_mode or status_mode == expected_mode
+                        ):
+                            break
+                        time.sleep(0.02)
             with open(PSTATE_SNAPSHOT, "r") as f:
                 c = f.read()
                 if c:

@@ -86,19 +86,107 @@ def estimate_power_watts(active_id):
     return PSTATE_WATTS.get(str(active_id).lower())
 
 
-def get_snapshot_field(key, snapshot_path="/run/nouveau/status"):
-    """Read a single key from /run/nouveau/status if present."""
+def read_status_snapshot(snapshot_path="/run/nouveau/status"):
+    """Read /run/nouveau/status into a dict of key -> value strings."""
+    data = {}
     try:
         if os.path.exists(snapshot_path):
             with open(snapshot_path, "r") as f:
                 for line in f:
                     if "=" in line:
                         k, v = line.strip().split("=", 1)
-                        if k == key:
-                            return v
+                        data[k.strip()] = v.strip()
     except Exception:
         pass
-    return None
+    return data
+
+
+def get_snapshot_field(key, snapshot_path="/run/nouveau/status"):
+    """Read a single key from /run/nouveau/status if present."""
+    return read_status_snapshot(snapshot_path).get(key)
+
+
+def snapshot_is_synced(
+    mode_path="/run/nouveau/mode",
+    pstate_snap="/run/nouveau/pstate",
+    status_snap="/run/nouveau/status",
+    expected_mode=None,
+    mode_mtime_ns=None,
+):
+    """Return True once nouveau-dynclockd has applied the latest /run/nouveau/mode and published pstate."""
+    if not os.path.exists(pstate_snap):
+        return False
+    if mode_mtime_ns is None:
+        if not os.path.exists(mode_path):
+            return True
+        try:
+            mode_mtime_ns = os.stat(mode_path).st_mtime_ns
+        except OSError:
+            return True
+    if expected_mode is None and os.path.exists(mode_path):
+        try:
+            with open(mode_path, "r") as f:
+                val = f.read().strip().lower()
+            if val:
+                expected_mode = val
+        except OSError:
+            pass
+
+    status = read_status_snapshot(status_snap)
+    if "mode_mtime_ns" in status:
+        try:
+            ack_ns = int(status["mode_mtime_ns"])
+        except ValueError:
+            ack_ns = -1
+        if ack_ns < mode_mtime_ns:
+            return False
+        if expected_mode and status.get("mode", "").lower() != expected_mode:
+            return False
+        return True
+
+    # Backwards compatibility for older running nouveau-dynclockd without mode_mtime_ns:
+    # require both pstate and status mtimes >= mode_mtime_ns AND matching mode in status.
+    try:
+        if os.stat(pstate_snap).st_mtime_ns < mode_mtime_ns:
+            return False
+        if os.path.exists(status_snap) and os.stat(status_snap).st_mtime_ns < mode_mtime_ns:
+            return False
+    except OSError:
+        return False
+    if expected_mode and "mode" in status and status["mode"].lower() != expected_mode:
+        return False
+    return True
+
+
+def wait_for_pstate_sync(
+    expected_mode=None,
+    mode_mtime_ns=None,
+    timeout=2.5,
+    poll_interval=0.02,
+    mode_path="/run/nouveau/mode",
+    pstate_snap="/run/nouveau/pstate",
+    status_snap="/run/nouveau/status",
+):
+    """Wait up to timeout seconds for nouveau-dynclockd to apply mode_path and refresh pstate_snap."""
+    if mode_mtime_ns is None and os.path.exists(mode_path):
+        try:
+            mode_mtime_ns = os.stat(mode_path).st_mtime_ns
+        except OSError:
+            mode_mtime_ns = None
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if snapshot_is_synced(
+            mode_path=mode_path,
+            pstate_snap=pstate_snap,
+            status_snap=status_snap,
+            expected_mode=expected_mode,
+            mode_mtime_ns=mode_mtime_ns,
+        ):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(poll_interval, max(0.005, deadline - time.monotonic())))
+
 
 def read_privileged_file(paths, bypass_snapshot=False):
     """Reads a file, attempting unprivileged /run/nouveau snapshot first, then direct read, then sudo."""
@@ -110,11 +198,12 @@ def read_privileged_file(paths, bypass_snapshot=False):
             if "pstate" in p and os.path.exists("/run/nouveau/pstate"):
                 try:
                     if os.path.exists("/run/nouveau/mode"):
-                        mode_mt = os.path.getmtime("/run/nouveau/mode")
-                        for _ in range(25):
-                            if os.path.getmtime("/run/nouveau/pstate") >= mode_mt:
-                                break
-                            time.sleep(0.01)
+                        mode_st = os.stat("/run/nouveau/mode")
+                        # Only wait if mode was touched recently (avoids stalling when daemon is stopped)
+                        if (time.time() - mode_st.st_mtime) < 10.0 and not snapshot_is_synced(
+                            mode_mtime_ns=mode_st.st_mtime_ns
+                        ):
+                            wait_for_pstate_sync(mode_mtime_ns=mode_st.st_mtime_ns, timeout=1.5)
                     with open("/run/nouveau/pstate", "r") as f:
                         c = f.read().strip()
                         if c:
@@ -751,11 +840,14 @@ def cmd_set(args):
         except PermissionError:
             subprocess.run(["sudo", "tee", mode_path], input="auto\n", text=True, capture_output=True)
 
-        mode_mt = os.path.getmtime(mode_path) if os.path.exists(mode_path) else 0
-        for _ in range(40):
-            if os.path.exists(pstate_snap) and os.path.getmtime(pstate_snap) >= mode_mt:
-                break
-            time.sleep(0.01)
+        mode_mt_ns = os.stat(mode_path).st_mtime_ns if os.path.exists(mode_path) else None
+        wait_for_pstate_sync(
+            expected_mode="auto",
+            mode_mtime_ns=mode_mt_ns,
+            timeout=2.5,
+            mode_path=mode_path,
+            pstate_snap=pstate_snap,
+        )
         print("[✓] Dynamic GPU governor active (Auto reclocking).")
         cmd_status(args)
         return
@@ -778,12 +870,15 @@ def cmd_set(args):
     except PermissionError:
         subprocess.run(["sudo", "tee", mode_path], input=f"locked:{target}\n", text=True, capture_output=True)
 
-    # Wait briefly (~20-50ms) for the root governor daemon to apply the P-state and refresh /run/nouveau/pstate
-    mode_mt = os.path.getmtime(mode_path) if os.path.exists(mode_path) else 0
-    for _ in range(50):
-        if os.path.exists(pstate_snap) and os.path.getmtime(pstate_snap) >= mode_mt:
-            break
-        time.sleep(0.01)
+    # Wait for the root governor daemon to apply the P-state and publish fresh /run/nouveau/{pstate,status}
+    mode_mt_ns = os.stat(mode_path).st_mtime_ns if os.path.exists(mode_path) else None
+    wait_for_pstate_sync(
+        expected_mode=f"locked:{target.lower()}",
+        mode_mtime_ns=mode_mt_ns,
+        timeout=2.5,
+        mode_path=mode_path,
+        pstate_snap=pstate_snap,
+    )
 
     print(f"[✓] Successfully locked GPU to P-State: {target} (Thermal runaway protection active).")
     cmd_status(args)

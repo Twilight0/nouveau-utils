@@ -929,12 +929,20 @@ def publish_runtime_telemetry(status_dict):
         pass
 
 
-def sleep_interruptible(duration, last_mode_mtime):
+def get_mode_mtime_ns():
+    """Returns nanosecond mtime of MODE_PATH, or 0 if absent."""
+    try:
+        return os.stat(MODE_PATH).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def sleep_interruptible(duration, last_mode_mtime_ns):
     """Sleeps up to duration seconds, waking early if /run/nouveau/mode is modified."""
     end_time = time.monotonic() + duration
     while time.monotonic() < end_time:
         try:
-            if os.path.exists(MODE_PATH) and os.path.getmtime(MODE_PATH) != last_mode_mtime:
+            if get_mode_mtime_ns() != last_mode_mtime_ns:
                 break
         except Exception:
             pass
@@ -1031,7 +1039,7 @@ def main():
             sys.stdout.flush()
 
         # 3. Check manual lock override (/run/nouveau/mode)
-        mode_mtime = os.path.getmtime(MODE_PATH) if os.path.exists(MODE_PATH) else 0
+        mode_mtime_ns = get_mode_mtime_ns()
         manual_state = read_manual_lock()
         if manual_state:
             capped = thermal_throttled or battery_throttled
@@ -1043,6 +1051,7 @@ def main():
 
             status_dict = {
                 "mode": f"locked:{manual_state}",
+                "mode_mtime_ns": mode_mtime_ns,
                 "active_pstate": current_hardware_state or target_state,
                 "target_pstate": target_state,
                 "idle_floor": effective_idle,
@@ -1057,7 +1066,7 @@ def main():
                 "gpu_busy_detail": hw_detail if hw_detail else {},
             }
             publish_runtime_telemetry(status_dict)
-            sleep_interruptible(config["POLL_INTERVAL"], mode_mtime)
+            sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)
             continue
 
         # 4. Check for dedicated 3D apps or high hardware GPU utilization
@@ -1141,6 +1150,7 @@ def main():
         # Publish world-readable snapshots
         status_dict = {
             "mode": "auto",
+            "mode_mtime_ns": mode_mtime_ns,
             "active_pstate": current_hardware_state or target_state,
             "target_pstate": target_state,
             "idle_floor": effective_idle,
@@ -1156,7 +1166,7 @@ def main():
         }
         publish_runtime_telemetry(status_dict)
 
-        sleep_interruptible(config["POLL_INTERVAL"], mode_mtime)
+        sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)
 
 
 if __name__ == "__main__":

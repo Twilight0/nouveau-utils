@@ -542,6 +542,101 @@ class TestNouveauCtrlParser(unittest.TestCase):
                 tel_opt = tui.get_telemetry(include_smm=True)
                 self.assertIn("3743 RPM", tel_opt["fan"])
 
+    def test_first_pass_status_waits_for_daemon_mode_ack(self):
+        """Regression: nouveau-ctrl status must not return stale pstate on first pass when daemon publishes mid-iteration."""
+        import threading
+        import time
+
+        ctrl = load_script_module("ctrl_sync", "nouveau-ctrl")
+        pstate_0f = SAMPLE_PSTATE.replace(
+            "07: core 202 MHz shader 405 MHz memory 324 MHz AC DC *",
+            "07: core 202 MHz shader 405 MHz memory 324 MHz",
+        ).replace(
+            "0f: core 590 MHz shader 1180 MHz memory 900 MHz",
+            "0f: core 590 MHz shader 1180 MHz memory 900 MHz AC DC *",
+        ).replace(
+            "AC: core 202 MHz shader 405 MHz memory 324 MHz",
+            "AC: core 590 MHz shader 1180 MHz memory 900 MHz",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mode_path = os.path.join(tmp, "mode")
+            pstate_snap = os.path.join(tmp, "pstate")
+            status_snap = os.path.join(tmp, "status")
+
+            # Initial state: daemon in auto @ 07
+            with open(mode_path, "w") as f:
+                f.write("auto\n")
+            old_mode_ns = os.stat(mode_path).st_mtime_ns
+            with open(pstate_snap, "w") as f:
+                f.write(SAMPLE_PSTATE)
+            with open(status_snap, "w") as f:
+                f.write(f"mode=auto\nmode_mtime_ns={old_mode_ns}\nactive_pstate=07\n")
+
+            # User writes locked:0f
+            time.sleep(0.01)
+            with open(mode_path, "w") as f:
+                f.write("locked:0f\n")
+            new_mode_ns = os.stat(mode_path).st_mtime_ns
+
+            # Simulate mid-iteration race: daemon finishes OLD iteration AFTER mode write,
+            # giving pstate_snap a newer mtime than mode_path while still containing 07!
+            time.sleep(0.01)
+            with open(pstate_snap, "w") as f:
+                f.write(SAMPLE_PSTATE)
+            with open(status_snap, "w") as f:
+                f.write(f"mode=auto\nmode_mtime_ns={old_mode_ns}\nactive_pstate=07\n")
+
+            self.assertFalse(
+                ctrl.snapshot_is_synced(
+                    mode_path=mode_path,
+                    pstate_snap=pstate_snap,
+                    status_snap=status_snap,
+                    expected_mode="locked:0f",
+                    mode_mtime_ns=new_mode_ns,
+                )
+            )
+
+            # Backwards-compat daemon (no mode_mtime_ns field): must ALSO reject mismatched mode=auto
+            with open(status_snap, "w") as f:
+                f.write("mode=auto\nactive_pstate=07\n")
+            self.assertFalse(
+                ctrl.snapshot_is_synced(
+                    mode_path=mode_path,
+                    pstate_snap=pstate_snap,
+                    status_snap=status_snap,
+                    expected_mode="locked:0f",
+                    mode_mtime_ns=new_mode_ns,
+                )
+            )
+
+            # Restore mode_mtime_ns=old_mode_ns and simulate daemon applying 0f 60ms later
+            with open(status_snap, "w") as f:
+                f.write(f"mode=auto\nmode_mtime_ns={old_mode_ns}\nactive_pstate=07\n")
+
+            def daemon_apply():
+                time.sleep(0.06)
+                with open(pstate_snap, "w") as f:
+                    f.write(pstate_0f)
+                with open(status_snap, "w") as f:
+                    f.write(f"mode=locked:0f\nmode_mtime_ns={new_mode_ns}\nactive_pstate=0f\n")
+
+            t = threading.Thread(target=daemon_apply)
+            t.start()
+            synced = ctrl.wait_for_pstate_sync(
+                expected_mode="locked:0f",
+                mode_mtime_ns=new_mode_ns,
+                timeout=1.0,
+                poll_interval=0.01,
+                mode_path=mode_path,
+                pstate_snap=pstate_snap,
+                status_snap=status_snap,
+            )
+            t.join()
+            self.assertTrue(synced)
+            with open(pstate_snap, "r") as f:
+                self.assertIn("0f: core 590 MHz shader 1180 MHz memory 900 MHz AC DC *", f.read())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

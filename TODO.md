@@ -25,3 +25,12 @@ Companion userspace dynamic frequency governor (`nouveau-dynclockd`), CLI (`nouv
   - Helper script to extract PureVideo HD (`VP4` `nv98_fuc084/085/086`) and Kepler/Maxwell `MSENC` firmware from official NVIDIA packages into `/lib/firmware/nouveau/`.
 - [ ] **3D Vision Integration**
   - Keep USB IR emitter kernel driver and VBlank sync decoupled in [`nouveau-3dvision`](https://github.com/Twilight0/nouveau-3dvision), with optional `nouveau-dynclockd` detection so 120 Hz stereo sessions automatically enforce the `>= 07` (`405 MHz` `dispclk`) floor.
+
+## 4. Telemetry & CLI Updates (`nouveau-dkms` PR #59 Follow-Ups)
+
+- [x] **Fix Stale First-Pass Status Read After Setting a P-State (`nouveau-ctrl status`)**
+  - Fixed the mid-iteration `/run/nouveau/pstate` mtime race and short wait timeout: `nouveau-dynclockd.py` now records nanosecond `mode_mtime_ns` in `/run/nouveau/status` after applying `/run/nouveau/mode`, and `nouveau-ctrl` / `nouveau-tui` wait for `status` acknowledgment (`mode_mtime_ns` + `mode`, with backwards-compatible fallback for older running daemons). Verified with regression test (`16/16` tests passing).
+- [ ] **Adopt New Unprivileged Sysfs Telemetry (`gpu_clock`, `gpu_clock_measured`, `gpu_pstate`, `gpu_busy_signals`)**
+  - Use the new unprivileged sysfs nodes from `nouveau-dkms` (`0006` + `0039`) in `nouveau-ctrl` and `nouveau-tui` so live core/memory clocks, VBIOS P-state ID, and armed PPWR signal masks can be read without root/debugfs or waiting on daemon snapshots.
+- [ ] **Coexistence / Detection for Future In-Kernel Governor (`NvDynClkGov`)**
+  - If `nouveau-dkms` introduces an opt-in in-kernel dynamic clock governor (`NvDynClkGov`), detect whether it is active so `nouveau-dynclockd` and `nouveau-ctrl set` warn or back off cleanly instead of fighting kernel `nvkm_clk_ustate()` writes.
