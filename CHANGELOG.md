@@ -2,6 +2,21 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.7.0] - 2026-12-13
+
+### Fixed
+- **Eliminate Per-Second ACPI EC & DRM Modeset-Lock Stalls (`nouveau-dynclockd`)**:
+  - Added a non-blocking stdlib `AF_NETLINK` (`NETLINK_KOBJECT_UEVENT=15`) `UeventMonitor` listening for `SUBSYSTEM=power_supply` and `SUBSYSTEM=drm`, eliminating per-second `/sys/class/power_supply/ADP0/online` reads (`~102 ms` Dell XPS L702X ACPI EC/SMM stalls) and per-second `/sys/kernel/debug/dri/0/state` reads (`drm_modeset_lock_all()` contention with 120 Hz compositor page-flips).
+  - Filtered out peripheral `power_supply` devices with `scope=Device` (such as Bluetooth game controllers).
+  - Scoped legacy `get_monitored_app_ticks()` fallback to active DRM client PIDs from `/sys/kernel/debug/dri/*/clients` instead of scanning all `/proc` PIDs (`~42–65 ms → <1 ms`).
+- **Eliminate Stale First-Pass `nouveau-ctrl status` After P-State Change (`nouveau-dynclockd`, `nouveau-ctrl`, `nouveau-tui`)**:
+  - `nouveau-dynclockd` now records nanosecond `mode_mtime_ns` in `/run/nouveau/status` after applying `/run/nouveau/mode` and refreshing `/run/nouveau/pstate`.
+  - `nouveau-ctrl` and `nouveau-tui` wait for `status` acknowledgment (`mode_mtime_ns` + matching `mode`, with backwards-compatible fallback for older running daemons and a 10 s staleness guard when stopped), preventing mid-iteration `mtime` races and short-timeout stale reads on the first `status` pass.
+
+### Changed
+- **Tests**: Added `test_first_pass_status_waits_for_daemon_mode_ack` and `test_uevent_power_scope_and_cached_display_state` in `tests/test_nouveau_utils.py` (`17/17` passing).
+- **Docs**: Updated `TODO.md` with GF106M benchmark targets and `nouveau-dkms` PR #59 follow-ups.
+
 ## [2.6.0] - 2026-12-05
 
 ### Fixed

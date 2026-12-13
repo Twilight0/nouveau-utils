@@ -1,5 +1,5 @@
 Name:           nouveau-utils
-Version:        2.6.0
+Version:        2.7.0
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
 License:        GPL-2.0-only
@@ -68,6 +68,9 @@ install -Dm644 %{SOURCE8} %{buildroot}%{_udevrulesdir}/99-nouveau-recover.rules
 %{_sysconfdir}/nouveau-dynclockd.d/apps.conf.sample
 
 %changelog
+* Sun Dec 13 2026 Twilight0 <twilight0@vivaldi.net> - 2.7.0-1
+- Release v2.7.0: Event-driven netlink power_supply/drm uevents, scoped /proc fallback, peripheral Device battery filtering, and mode_mtime_ns snapshot sync fixing stale first-pass nouveau-ctrl status.
+
 * Sat Dec 05 2026 Twilight0 <twilight0@vivaldi.net> - 2.6.0-1
 - Release v2.6.0: Eliminate dell_smm/i8k SMM desktop/audio freeze, use fast /run/nouveau snapshots, and parallelize nouveau-ctrl & nouveau-tui telemetry.
 

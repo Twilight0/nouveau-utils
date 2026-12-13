@@ -1,3 +1,12 @@
+nouveau-utils (2.7.0-1) unstable; urgency=medium
+
+  * Release v2.7.0: Event-driven netlink power_supply/drm uevents (eliminating
+    102ms ACPI EC & drm_modeset_lock_all stalls), scoped /proc client tick
+    fallback, peripheral Device battery filtering, and mode_mtime_ns snapshot
+    acknowledgment fixing stale first-pass nouveau-ctrl status reads.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Sun, 13 Dec 2026 19:55:00 +0200
+
 nouveau-utils (2.6.0-1) unstable; urgency=medium
 
   * Release v2.6.0: Eliminate dell_smm/i8k SMM desktop/audio freeze, use
