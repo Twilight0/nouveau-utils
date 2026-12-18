@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Userspace dynamic frequency governor, CLI management tool, and interactive TUI for Nouveau"
 arch=('any')
 url="https://github.com/Twilight0/nouveau-utils"
-license=('GPL-2.0-only')
+license=('MIT')
 depends=('python')
 optdepends=(
   'nouveau-dkms: out-of-tree dynamic reclocking DKMS module'
