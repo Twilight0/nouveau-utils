@@ -125,4 +125,4 @@ Set these in `/etc/modprobe.d/nouveau.conf` (or `/usr/lib/modprobe.d/nouveau.con
 
 ## License
 
-GPL-2.0-only
+MIT
