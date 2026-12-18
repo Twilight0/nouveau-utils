@@ -2,7 +2,7 @@ Name:           nouveau-utils
 Version:        2.7.0
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
-License:        GPL-2.0-only
+License:        MIT
 URL:            https://github.com/Twilight0/nouveau-utils
 Source0:        nouveau-dynclockd.conf
 Source1:        nouveau-dynclockd.py
