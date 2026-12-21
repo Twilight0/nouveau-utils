@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-nouveau-tui - Interactive GPU Performance & Reclocking Manager for Nouveau Fermi (GF100-GF119)
+nouveau-tui - Interactive GPU Performance & Reclocking Manager for Nouveau
 Designed with a clean, focused 3-tab layout matching pulsemixer / qpowerconfig:
  - Tab 1: P-States & Governor (Manual clock locking + Dynamic Governor auto-reclock toggle + Thermal Cap adjustment)
  - Tab 2: 3D Clients (Live active DRM GPU clients & PIDs)
  - Tab 3: Telemetry (Real-time clocks, temperature, voltage, fan speed, PCIe link & hardware sensors)
 """
 
+import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import curses
@@ -18,6 +19,16 @@ import subprocess
 import sys
 import time
 
+for _lib_dir in (
+    os.path.dirname(os.path.realpath(__file__)),
+    "/usr/share/nouveau-utils",
+    "/usr/local/share/nouveau-utils",
+):
+    if _lib_dir and os.path.isdir(_lib_dir) and _lib_dir not in sys.path:
+        sys.path.insert(0, _lib_dir)
+
+import nouveau_gpu
+
 PSTATE_PATH = "/sys/kernel/debug/dri/0/pstate"
 CLIENTS_PATH = "/sys/kernel/debug/dri/0/clients"
 CONFIG_PATH = "/etc/nouveau-dynclockd.conf"
@@ -27,45 +38,50 @@ PSTATE_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "pstate")
 CLIENTS_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "clients")
 STATUS_SNAPSHOT = os.path.join(SNAPSHOT_DIR, "status")
 MODE_PATH = os.path.join(SNAPSHOT_DIR, "mode")
-UNSAFE_SMM_HWMON_DRIVERS = {"dell_smm", "i8k"}
+UNSAFE_SMM_HWMON_DRIVERS = nouveau_gpu.UNSAFE_SMM_HWMON_DRIVERS
 _CACHED_DMESG_TOTAL_MIB = None
+_ACTIVE_CARD = None
 
-PSTATE_DESCRIPTIONS = {
-    "03": "P12 Low-Power Standby / Idle",
-    "07": "P8  Standard 2D Desktop",
-    "08": "P8  Standard 2D Desktop",
-    "0f": "P0  Full 3D Performance",
-    "10": "OC  Boost / Overclock",
-}
-PSTATE_WATTS = {
-    "03": 4.2,
-    "07": 8.5,
-    "0a": 19.5,
-    "0f": 38.0,
-    "10": 46.5,
-}
-SPARK_CHARS = " ▂▃▄▅▆▇█"
+PSTATE_DESCRIPTIONS = dict(nouveau_gpu.PSTATE_LABELS)
+PSTATE_WATTS = dict(nouveau_gpu.PSTATE_WATTS)
+SPARK_CHARS = nouveau_gpu.SPARK_CHARS
 
 
 def render_sparkline(samples, min_val=0.0, max_val=100.0, width=20):
-    vals = list(samples)[-width:]
-    if not vals:
-        return ""
-    span = max_val - min_val
-    if span <= 0:
-        span = 1.0
-    out = []
-    for v in vals:
-        norm = (v - min_val) / span
-        idx = max(0, min(7, int(round(norm * 7))))
-        out.append(SPARK_CHARS[idx])
-    return "".join(out)
+    return nouveau_gpu.render_sparkline(samples, min_val=min_val, max_val=max_val, width=width)
 
 
 def estimate_power_watts(active_id):
-    if not active_id:
-        return None
-    return PSTATE_WATTS.get(str(active_id).lower())
+    return nouveau_gpu.estimate_power_watts(active_id)
+
+
+def get_active_card(refresh=False, selector=None):
+    global _ACTIVE_CARD
+    if not refresh and selector is None and _ACTIVE_CARD is not None:
+        return _ACTIVE_CARD
+    card, _, _ = nouveau_gpu.select_nouveau_card(selector=selector, config_path=CONFIG_PATH)
+    _ACTIVE_CARD = card
+    return card
+
+
+def get_pstate_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "pstate")
+
+
+def get_clients_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "clients")
+
+
+def get_vram_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_vram_debugfs_candidates(c)
+
+
+def snapshot_matches_card(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.snapshot_matches_card(nouveau_gpu.read_status_snapshot(STATUS_SNAPSHOT), c)
 
 def run_cmd(cmd, timeout=3):
     try:
@@ -73,62 +89,71 @@ def run_cmd(cmd, timeout=3):
     except Exception:
         return ""
 
-def read_debugfs_file(path):
+def read_debugfs_file(path, bypass_snapshot=False):
+    paths = [path] if isinstance(path, str) else list(path)
     # Check world-readable runtime snapshot first (zero privilege, instant < 0.1ms read)
-    if "pstate" in path and os.path.exists(PSTATE_SNAPSHOT):
-        try:
-            if os.path.exists(MODE_PATH):
-                mode_st = os.stat(MODE_PATH)
-                mode_mt_ns = mode_st.st_mtime_ns
-                expected_mode = None
+    if not bypass_snapshot:
+        for p in paths:
+            if "pstate" in p and os.path.exists(PSTATE_SNAPSHOT):
                 try:
-                    with open(MODE_PATH, "r") as mf:
-                        expected_mode = mf.read().strip().lower() or None
-                except OSError:
+                    if os.path.exists(MODE_PATH):
+                        mode_st = os.stat(MODE_PATH)
+                        mode_mt_ns = mode_st.st_mtime_ns
+                        expected_mode = None
+                        try:
+                            with open(MODE_PATH, "r") as mf:
+                                expected_mode = mf.read().strip().lower() or None
+                        except OSError:
+                            pass
+                        if (time.time() - mode_st.st_mtime) < 10.0:
+                            for _ in range(25):
+                                status_mode = None
+                                ack_ns = None
+                                if os.path.exists(STATUS_SNAPSHOT):
+                                    try:
+                                        with open(STATUS_SNAPSHOT, "r") as sf:
+                                            for sline in sf:
+                                                if sline.startswith("mode="):
+                                                    status_mode = sline.split("=", 1)[1].strip().lower()
+                                                elif sline.startswith("mode_mtime_ns="):
+                                                    ack_ns = int(sline.split("=", 1)[1].strip())
+                                    except Exception:
+                                        pass
+                                if ack_ns is not None:
+                                    if ack_ns >= mode_mt_ns and (not expected_mode or status_mode == expected_mode):
+                                        break
+                                elif os.stat(PSTATE_SNAPSHOT).st_mtime_ns >= mode_mt_ns and (
+                                    not expected_mode or not status_mode or status_mode == expected_mode
+                                ):
+                                    break
+                                time.sleep(0.02)
+                    with open(PSTATE_SNAPSHOT, "r") as f:
+                        c = f.read()
+                        if c:
+                            return c
+                except Exception:
                     pass
-                if (time.time() - mode_st.st_mtime) < 10.0:
-                    for _ in range(25):
-                        status_mode = None
-                        ack_ns = None
-                        if os.path.exists(STATUS_SNAPSHOT):
-                            try:
-                                with open(STATUS_SNAPSHOT, "r") as sf:
-                                    for sline in sf:
-                                        if sline.startswith("mode="):
-                                            status_mode = sline.split("=", 1)[1].strip().lower()
-                                        elif sline.startswith("mode_mtime_ns="):
-                                            ack_ns = int(sline.split("=", 1)[1].strip())
-                            except Exception:
-                                pass
-                        if ack_ns is not None:
-                            if ack_ns >= mode_mt_ns and (not expected_mode or status_mode == expected_mode):
-                                break
-                        elif os.stat(PSTATE_SNAPSHOT).st_mtime_ns >= mode_mt_ns and (
-                            not expected_mode or not status_mode or status_mode == expected_mode
-                        ):
-                            break
-                        time.sleep(0.02)
-            with open(PSTATE_SNAPSHOT, "r") as f:
-                c = f.read()
-                if c:
-                    return c
-        except Exception:
-            pass
-    elif "clients" in path and os.path.exists(CLIENTS_SNAPSHOT):
-        try:
-            with open(CLIENTS_SNAPSHOT, "r") as f:
-                c = f.read()
-                if c:
-                    return c
-        except Exception:
-            pass
+            elif "clients" in p and os.path.exists(CLIENTS_SNAPSHOT):
+                try:
+                    with open(CLIENTS_SNAPSHOT, "r") as f:
+                        c = f.read()
+                        if c:
+                            return c
+                except Exception:
+                    pass
 
-    try:
-        with open(path, "r") as f:
-            return f.read()
-    except Exception:
-        pass
-    return run_cmd(f"sudo -n /bin/cat {path} 2>/dev/null", timeout=1)
+    for p in paths:
+        try:
+            with open(p, "r") as f:
+                c = f.read()
+                if c:
+                    return c
+        except Exception:
+            pass
+        out = run_cmd(f"sudo -n /bin/cat {p} 2>/dev/null", timeout=1)
+        if out:
+            return out
+    return ""
 
 def save_config_keys(updates, conf_path=None):
     target_path = conf_path or CONFIG_PATH
@@ -217,23 +242,23 @@ def save_auto_recover_enabled(enabled, conf_path=None):
         except Exception:
             return False
 
-def get_pstates():
+def get_pstates(card=None):
+    c = card if card is not None else get_active_card()
+    snap_ok = snapshot_matches_card(c)
     pstates = []
     active_code = None
-    content = read_debugfs_file(PSTATE_PATH)
+    content = read_debugfs_file(get_pstate_candidates(c), bypass_snapshot=not snap_ok)
 
     for line in content.splitlines():
         line = line.strip()
-        if not line or line.startswith("AC:") or line.startswith("DC:"):
-            continue
-        if line.startswith("VRAM:"):
+        if not line or line.startswith(("AC:", "DC:", "none:", "--:", "VRAM:")):
             continue
         parts = line.split(":")
         if len(parts) >= 2:
             code = parts[0].strip()
             rest = parts[1].strip()
             is_active = ("*" in rest)
-            
+
             core_m = re.search(r'core\s+(?:(\d+)-)?(\d+)', rest)
             shader_m = re.search(r'shader\s+(?:(\d+)-)?(\d+)', rest)
             mem_m = re.search(r'memory\s+(?:(\d+)-)?(\d+)', rest)
@@ -257,25 +282,20 @@ def get_pstates():
     return pstates, active_code
 
 def _read_sysfs(path):
-    try:
-        with open(path, "r") as f:
-            return f.read().strip()
-    except Exception:
-        return None
+    return nouveau_gpu.read_sysfs(path)
 
-def _is_gpu_runtime_suspended():
-    """Returns True if the Nouveau PCI device is in runtime-PM D3cold/suspended state."""
-    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
-        try:
-            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
-                st = _read_sysfs(os.path.join(os.path.dirname(drv_link), "power", "runtime_status"))
-                return bool(st and st.strip().lower() == "suspended")
-        except OSError:
-            continue
-    return False
+def _is_gpu_runtime_suspended(card=None):
+    """Returns True if the selected Nouveau PCI device is in runtime-PM D3cold/suspended state."""
+    c = card if card is not None else get_active_card()
+    if c is not None:
+        return nouveau_gpu.is_card_runtime_suspended(c)
+    cards = nouveau_gpu.discover_nouveau_cards(resolve_names=False)
+    return nouveau_gpu.is_card_runtime_suspended(cards[0]) if cards else False
 
 
-def get_telemetry(include_smm=False):
+def get_telemetry(include_smm=False, card=None):
+    c = card if card is not None else get_active_card()
+    snap_ok = snapshot_matches_card(c)
     temp_str = "N/A"
     temp_val = None
     volt_str = "N/A"
@@ -283,16 +303,13 @@ def get_telemetry(include_smm=False):
     pcie_str = "N/A"
     throttle_temp = 80
 
-    if _is_gpu_runtime_suspended():
+    suspended = _is_gpu_runtime_suspended(c)
+    if suspended:
         temp_str = "Suspended (D3cold)"
         gpu_hwmons = []
     else:
-        gpu_hwmons = glob.glob("/sys/class/drm/card0/device/hwmon/hwmon*/")
-        if not gpu_hwmons:
-            for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
-                if _read_sysfs(os.path.join(p, "name")) == "nouveau":
-                    gpu_hwmons = [p]
-                    break
+        hwmon_dir = nouveau_gpu.find_card_hwmon_dir(c)
+        gpu_hwmons = [hwmon_dir] if hwmon_dir else []
 
     for hwmon in gpu_hwmons:
         raw_temp = _read_sysfs(os.path.join(hwmon, "temp1_input"))
@@ -323,16 +340,10 @@ def get_telemetry(include_smm=False):
             if fan_str != "N/A" and "SMM skipped" not in fan_str:
                 break
 
-    # PCIe Link
-    dev_path = "/sys/bus/pci/devices/0000:01:00.0/"
-    cur_spd = _read_sysfs(dev_path + "current_link_speed")
-    cur_wid = _read_sysfs(dev_path + "current_link_width")
-    max_spd = _read_sysfs(dev_path + "max_link_speed")
-    max_wid = _read_sysfs(dev_path + "max_link_width")
-    if cur_spd and cur_wid and max_spd and max_wid:
-        gen_cur = " (Gen1)" if "2.5" in cur_spd else (" (Gen2)" if "5.0" in cur_spd else "")
-        gen_max = " (Gen1)" if "2.5" in max_spd else (" (Gen2)" if "5.0" in max_spd else "")
-        pcie_str = f"{cur_spd.replace(' PCIe', '')}{gen_cur} x{cur_wid}  [Max: {max_spd.replace(' PCIe', '')}{gen_max} x{max_wid}]"
+    # PCIe Link (scoped to selected card, skipped if D3cold suspended)
+    cur_link, max_link = nouveau_gpu.read_card_pcie_link(c)
+    if cur_link:
+        pcie_str = f"{cur_link}  [Max: {max_link}]" if max_link else cur_link
 
     # Read configured throttle & busyness limits
     busy_high_threshold = 75
@@ -365,7 +376,7 @@ def get_telemetry(include_smm=False):
     irqs_per_sec = None
     gpu_busy_pct = None
 
-    if os.path.exists(MODE_PATH):
+    if snap_ok and os.path.exists(MODE_PATH):
         try:
             with open(MODE_PATH, "r") as f:
                 val = f.read().strip()
@@ -377,7 +388,7 @@ def get_telemetry(include_smm=False):
         except Exception:
             pass
 
-    if os.path.exists(STATUS_SNAPSHOT):
+    if snap_ok and os.path.exists(STATUS_SNAPSHOT):
         try:
             with open(STATUS_SNAPSHOT, "r") as f:
                 for line in f:
@@ -403,7 +414,7 @@ def get_telemetry(include_smm=False):
             pass
 
     power = get_power_source()
-    vram = get_vram_data()
+    vram = get_vram_data(card=c)
     if vram["total_mib"] and vram["used_mib"] is not None:
         vram_str = f"{vram['used_mib']:.0f} / {vram['total_mib']:.0f} MiB ({100.0 * vram['used_mib'] / vram['total_mib']:.0f}%)"
     elif vram["total_mib"]:
@@ -417,6 +428,9 @@ def get_telemetry(include_smm=False):
     if power == "BAT" and "Gen1" in pcie_str:
         pcie_str += " [Bat 07 cap]"
 
+    pstate_cands = get_pstate_candidates(c)
+    iface_path = next((p for p in pstate_cands if os.path.exists(p)), pstate_cands[0] if pstate_cands else PSTATE_PATH)
+
     return {
         "temp": temp_str,
         "temp_val": temp_val,
@@ -428,6 +442,7 @@ def get_telemetry(include_smm=False):
         "busy_low_threshold": busy_low_threshold,
         "load_2d_state": load_2d_state,
         "daemon": daemon_active,
+        "daemon_governs_card": snap_ok,
         "auto_recover": get_auto_recover_enabled(),
         "power": power_str,
         "vram": vram_str,
@@ -438,74 +453,23 @@ def get_telemetry(include_smm=False):
         "idle_floor": idle_floor,
         "irqs_per_sec": irqs_per_sec,
         "gpu_busy_percent": gpu_busy_pct,
+        "kernel_interface": iface_path,
     }
 
 
 def parse_drm_size_mib(val_str):
-    if not val_str:
-        return None
-    parts = val_str.strip().split()
-    try:
-        num = float(parts[0])
-    except (ValueError, IndexError):
-        return None
-    unit = parts[1].lower() if len(parts) > 1 else "b"
-    if unit == "kib":
-        return num / 1024.0
-    if unit == "mib":
-        return num
-    if unit == "gib":
-        return num * 1024.0
-    return num / (1024.0 * 1024.0)
+    return nouveau_gpu.parse_drm_size_mib(val_str)
 
 
 def get_pid_drm_fdinfo(pid, proc_root="/proc"):
-    fdinfo_dir = os.path.join(proc_root, str(pid), "fdinfo")
-    if not os.path.isdir(fdinfo_dir):
-        return None
-    clients_by_id = {}
-    try:
-        entries = os.listdir(fdinfo_dir)
-    except OSError:
-        return None
-    for fd_name in entries:
-        fpath = os.path.join(fdinfo_dir, fd_name)
-        try:
-            with open(fpath, "r") as f:
-                content = f.read()
-        except OSError:
-            continue
-        if "drm-driver:" not in content:
-            continue
-        kv = {}
-        for line in content.splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                kv[k.strip()] = v.strip()
-        if kv.get("drm-driver") != "nouveau":
-            continue
-        if "drm-total-vram" not in kv and "drm-total-gtt" not in kv:
-            continue
-        cid = kv.get("drm-client-id") or f"fd:{fd_name}"
-        if cid in clients_by_id:
-            continue
-        clients_by_id[cid] = {
-            "vram_mib": parse_drm_size_mib(kv.get("drm-total-vram")) or 0.0,
-            "resident_vram_mib": parse_drm_size_mib(kv.get("drm-resident-vram")) or 0.0,
-            "gtt_mib": parse_drm_size_mib(kv.get("drm-total-gtt")) or 0.0,
-        }
-    if not clients_by_id:
-        return None
-    return {
-        "vram_mib": sum(c["vram_mib"] for c in clients_by_id.values()),
-        "resident_vram_mib": sum(c["resident_vram_mib"] for c in clients_by_id.values()),
-        "gtt_mib": sum(c["gtt_mib"] for c in clients_by_id.values()),
-    }
+    return nouveau_gpu.get_pid_drm_fdinfo(pid, proc_root=proc_root)
 
 
-def get_clients():
+def get_clients(card=None):
+    c = card if card is not None else get_active_card()
+    snap_ok = snapshot_matches_card(c)
     clients = []
-    content = read_debugfs_file(CLIENTS_PATH)
+    content = read_debugfs_file(get_clients_candidates(c), bypass_snapshot=not snap_ok)
     lines = content.splitlines()
     if len(lines) > 1:
         for line in lines[1:]:
@@ -566,33 +530,36 @@ def get_power_source():
     except Exception:
         return "UNKNOWN"
 
-def get_vram_data():
+def get_vram_data(card=None):
     global _CACHED_DMESG_TOTAL_MIB
+    c = card if card is not None else get_active_card()
+    snap_ok = snapshot_matches_card(c)
     total_mib = None
     used_mib = None
     source = None
-    try:
-        snap = "/run/nouveau/vram"
-        if os.path.exists(snap) and (time.time() - os.path.getmtime(snap)) < 15:
-            vals = {}
-            with open(snap, "r") as f:
-                for line in f:
-                    if "=" in line:
-                        k, v = line.strip().split("=", 1)
-                        vals[k.strip()] = v.strip()
-            if "used_mib" in vals:
-                used_mib = float(vals["used_mib"])
-                source = "daemon"
-            if "total_mib" in vals:
-                try:
-                    total_mib = int(float(vals["total_mib"]))
-                except ValueError:
-                    pass
-    except Exception:
-        pass
+    if snap_ok:
+        try:
+            snap = "/run/nouveau/vram"
+            if os.path.exists(snap) and (time.time() - os.path.getmtime(snap)) < 15:
+                vals = {}
+                with open(snap, "r") as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.strip().split("=", 1)
+                            vals[k.strip()] = v.strip()
+                if "used_mib" in vals:
+                    used_mib = float(vals["used_mib"])
+                    source = "daemon"
+                if "total_mib" in vals:
+                    try:
+                        total_mib = int(float(vals["total_mib"]))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
     if used_mib is None or total_mib is None:
         try:
-            raw = read_debugfs_file(PSTATE_PATH)
+            raw = read_debugfs_file(get_pstate_candidates(c), bypass_snapshot=not snap_ok)
             if raw:
                 m = re.search(r"VRAM:\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", raw)
                 if m:
@@ -603,9 +570,8 @@ def get_vram_data():
             pass
     if used_mib is None:
         try:
-            for node in ("/sys/kernel/debug/dri/0/gpuva",
-                          "/sys/kernel/debug/dri/0000:01:00.0/gpuva"):
-                raw = read_debugfs_file(node)
+            for node in [p for p in get_vram_candidates(c) if p.endswith("gpuva")]:
+                raw = read_debugfs_file(node, bypass_snapshot=not snap_ok)
                 if not raw:
                     continue
                 total_bytes = 0
@@ -656,7 +622,7 @@ class Style:
 class NouveauTUI:
     MODE_NAMES = ["1 P-States & Governor", "2 3D Clients", "3 Telemetry"]
 
-    def __init__(self, stdscr, include_smm=False):
+    def __init__(self, stdscr, include_smm=False, card_selector=None):
         self.screen = stdscr
         self.include_smm = include_smm
         self.active_mode = 0
@@ -664,6 +630,13 @@ class NouveauTUI:
         self.top_idx = 0
         self.status_msg = ""
         self.status_color = 1
+
+        selected, cards, err = nouveau_gpu.select_nouveau_card(selector=card_selector, config_path=CONFIG_PATH)
+        self.cards = cards
+        self.card = selected
+        if err:
+            self.status_msg = err
+            self.status_color = 2
 
         self.pstates = []
         self.active_pstate = "07"
@@ -713,9 +686,9 @@ class NouveauTUI:
 
     def refresh_data(self):
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_p = pool.submit(get_pstates)
-            f_t = pool.submit(get_telemetry, include_smm=self.include_smm)
-            f_c = pool.submit(get_clients)
+            f_p = pool.submit(get_pstates, card=self.card)
+            f_t = pool.submit(get_telemetry, include_smm=self.include_smm, card=self.card)
+            f_c = pool.submit(get_clients, card=self.card)
             self.pstates, self.active_pstate = f_p.result()
             self.telemetry = f_t.result()
             self.clients = f_c.result()
@@ -753,7 +726,18 @@ class NouveauTUI:
             self.safe_addstr(0, x, f" {title} ", attr)
             x += len(title) + 4
 
+        if self.card is not None:
+            if len(self.cards) > 1:
+                idx = next((i + 1 for i, c in enumerate(self.cards) if c.card == self.card.card), 1)
+                pill = f" [g] GPU {idx}/{len(self.cards)}: {self.card.card} {self.card.short_label} "
+            else:
+                pill = f" {self.card.card}: {self.card.short_label} "
+            pill_x = cols - len(pill) - 2
+            if pill_x > x + 1:
+                self.safe_addstr(0, pill_x, pill, self.magenta | curses.A_BOLD)
+
     def draw_keybind_ribbon(self, start_y, cols):
+        gpu_hint = ("g", f"Switch GPU ({len(self.cards)})") if len(self.cards) > 1 else ("g", "GPU Info")
         if self.active_mode == 0:
             row1 = [
                 ("Space/Enter", "Lock / Toggle"),
@@ -766,6 +750,7 @@ class NouveauTUI:
             row2 = [
                 ("1..3", "Direct Tab"),
                 ("← / →", "Switch Tabs"),
+                gpu_hint,
                 ("F1", "Help"),
                 ("Esc", "Quit"),
             ]
@@ -777,6 +762,7 @@ class NouveauTUI:
             row2 = [
                 ("1..3", "Direct Tab"),
                 ("← / →", "Switch Tabs"),
+                gpu_hint,
                 ("F1", "Help"),
                 ("Esc", "Quit"),
             ]
@@ -789,6 +775,7 @@ class NouveauTUI:
             row2 = [
                 ("1..3", "Direct Tab"),
                 ("← / →", "Switch Tabs"),
+                gpu_hint,
                 ("F1", "Help"),
                 ("Esc", "Quit"),
             ]
@@ -985,7 +972,8 @@ class NouveauTUI:
                 self.safe_addstr(y, badge_x, radio, radio_col)
 
                 y += 1
-                bar_content = self.render_bar(bar_avail_width, p["core"], 590)
+                max_pstate_core = max((ps["core"] for ps in self.pstates), default=590) or 590
+                bar_content = self.render_bar(bar_avail_width, p["core"], max_pstate_core)
                 self.safe_addstr(y, 6, f"{Style.bar_left_mono}{bar_content}{Style.bar_right_mono}", self.green if is_active else curses.A_NORMAL)
 
                 y += 1
@@ -1044,8 +1032,12 @@ class NouveauTUI:
                 trend_bits.append(f"Busy [{render_sparkline(self.busy_history, 0.0, 100.0, 12)}] {self.busy_history[-1]:.0f}%")
             trends_str = "  |  ".join(trend_bits) if trend_bits else "Collecting..."
 
+            chipset_str = self.card.label if self.card else "NVIDIA Nouveau GPU"
+            slot_str = f"{self.card.card}  ({self.card.bdf})" if self.card else "N/A"
+            iface_str = self.telemetry.get("kernel_interface", PSTATE_PATH)
             stats_rows = [
-                ("GPU Chipset", "NVIDIA GF106M (GeForce GT 555M / Fermi)"),
+                ("GPU Chipset", chipset_str),
+                ("DRM / PCI Slot", slot_str),
                 ("Driver Backend", "nouveau (Mesa / Linux DRM)"),
                 ("Active P-State", f"{self.active_pstate} ({PSTATE_DESCRIPTIONS.get(self.active_pstate, 'Unknown')})"),
                 ("Core Temperature", self.telemetry.get("temp", "N/A")),
@@ -1059,7 +1051,7 @@ class NouveauTUI:
                 ("Power Source", self.telemetry.get("power", "N/A")),
                 ("Dynamic Daemon", "Active / Running (Auto)" if self.telemetry.get("daemon") else "Inactive / Locked (Manual)"),
                 ("Auto-Recover (Dev)", "Enabled (WEDGED=rebind)" if self.telemetry.get("auto_recover") else "Disabled (Default)"),
-                ("Kernel Interface", PSTATE_PATH),
+                ("Kernel Interface", iface_str),
             ]
 
             row_step = 2 if (y + len(stats_rows) * 2) <= max_drawable_y + 1 else 1
@@ -1082,19 +1074,91 @@ class NouveauTUI:
                     val_col = (self.red | curses.A_BOLD) if "THROTTLED" in val else self.green
                 elif label == "Auto-Recover (Dev)":
                     val_col = (self.yellow | curses.A_BOLD) if self.telemetry.get("auto_recover") else curses.A_DIM
+                elif label == "GPU Chipset":
+                    val_col = self.green | curses.A_BOLD
+                elif label == "DRM / PCI Slot":
+                    val_col = self.cyan
                 else:
-                    val_col = self.green if ("Active" in val or "555M" in val or "RPM" in val or "Normal" in val) else (self.red if "THROTTLED" in val else self.yellow)
+                    val_col = self.green if ("Active" in val or "RPM" in val or "Normal" in val) else (self.red if "THROTTLED" in val else self.yellow)
                 self.safe_addstr(y, 32, val[:cols - 34], val_col)
                 y += row_step
 
         self.screen.refresh()
+
+    def open_card_selector(self):
+        self.cards = nouveau_gpu.discover_nouveau_cards()
+        if not self.cards:
+            self.status_msg = "No Nouveau DRM GPUs detected under /sys/class/drm."
+            self.status_color = 3
+            return
+        if len(self.cards) == 1:
+            c = self.cards[0]
+            self.card = c
+            self.status_msg = f"Single GPU detected: {c.card} [{c.bdf}] — {c.label}"
+            self.status_color = 1
+            return
+
+        sel_idx = next((i for i, c in enumerate(self.cards) if self.card and c.card == self.card.card), 0)
+        h, w = self.screen.getmaxyx()
+        win_h = min(h - 4, len(self.cards) + 6)
+        win_w = min(w - 4, 78)
+        start_y = max(1, (h - win_h) // 2)
+        start_x = max(2, (w - win_w) // 2)
+        win = curses.newwin(win_h, win_w, start_y, start_x)
+        win.keypad(True)
+
+        while True:
+            win.erase()
+            win.border(0)
+            win.addstr(0, 3, " Select Nouveau GPU ", curses.A_BOLD)
+            for i, c in enumerate(self.cards):
+                row_y = 2 + i
+                if row_y >= win_h - 2:
+                    break
+                is_cur = (i == sel_idx)
+                arrow = Style.arrow_focused if is_cur else " "
+                pm = "D3cold" if c.runtime_suspended else "Active"
+                line = f" {arrow} {c.card:<6} {c.bdf:<13} {c.short_label:<18} [{pm}]"
+                attr = (self.inv | curses.A_BOLD) if is_cur else curses.A_NORMAL
+                try:
+                    win.addstr(row_y, 2, line[:win_w - 4], attr)
+                except curses.error:
+                    pass
+            try:
+                win.addstr(win_h - 2, 3, "[↑/↓] Move  [Enter] Select  [Esc/q] Cancel"[:win_w - 6], curses.A_DIM)
+            except curses.error:
+                pass
+            win.refresh()
+
+            ch = win.getch()
+            if ch in (ord('q'), 27):
+                break
+            elif ch in (curses.KEY_UP, ord('k')):
+                sel_idx = (sel_idx - 1) % len(self.cards)
+            elif ch in (curses.KEY_DOWN, ord('j')):
+                sel_idx = (sel_idx + 1) % len(self.cards)
+            elif ch in (10, 13, ord(' '), curses.KEY_ENTER):
+                chosen = self.cards[sel_idx]
+                if not self.card or chosen.card != self.card.card:
+                    self.card = chosen
+                    self.focus_idx = 0
+                    self.temp_history.clear()
+                    self.clock_history.clear()
+                    self.watt_history.clear()
+                    self.busy_history.clear()
+                    self.refresh_data()
+                    self.status_msg = f"Switched to {chosen.card} [{chosen.bdf}] — {chosen.label}"
+                    self.status_color = 1
+                break
 
     def display_helpwin(self):
         doc = [
             ("j k   ↑ ↓",            "Navigate P-States or Governor"),
             ("Space / Enter",        "Lock P-State / Toggle Governor"),
             ("a",                    "Enable auto dynamic governor"),
+            ("g",                    "Select detected Nouveau GPU card"),
             ("t / - / +",            "Adjust thermal throttle limit (50-95 °C)"),
+            ("b / l",                "Set HW busy threshold / Cycle 2D P-State"),
             ("w",                    "Toggle dev auto-recover on WEDGED=rebind"),
             ("r",                    "Refresh telemetry & hardware status"),
             ("1  2  3",              "Jump directly to mode tab"),
@@ -1144,8 +1208,8 @@ class NouveauTUI:
                 self.display_helpwin()
                 continue
 
-            # Switch tabs: Tab, Shift+Tab, Left/Right arrows, h/l
-            elif ch in (ord('\t'), curses.KEY_RIGHT, ord('l')):
+            # Switch tabs: Tab, Shift+Tab, Left/Right arrows, h
+            elif ch in (ord('\t'), curses.KEY_RIGHT):
                 self.active_mode = (self.active_mode + 1) % len(self.MODE_NAMES)
                 self.focus_idx = 0
                 self.refresh_data()
@@ -1154,6 +1218,9 @@ class NouveauTUI:
                 self.active_mode = (self.active_mode - 1) % len(self.MODE_NAMES)
                 self.focus_idx = 0
                 self.refresh_data()
+
+            elif ch == ord('g'):
+                self.open_card_selector()
 
             elif ord('1') <= ch <= ord('3'):
                 self.active_mode = ch - ord('1')
@@ -1180,7 +1247,7 @@ class NouveauTUI:
                 self.execute_selection()
 
             elif ch == ord('a'):
-                os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+                nouveau_gpu.ensure_dir(SNAPSHOT_DIR)
                 try:
                     with open(MODE_PATH, "w") as f:
                         f.write("auto\n")
@@ -1255,7 +1322,7 @@ class NouveauTUI:
 
     def execute_selection(self):
         if self.active_mode == 0:
-            os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+            nouveau_gpu.ensure_dir(SNAPSHOT_DIR)
             if self.focus_idx == 0:
                 lock_target = self.telemetry.get("lock_target")
                 if lock_target:
@@ -1282,30 +1349,36 @@ class NouveauTUI:
                 p_idx = self.focus_idx - 1
                 if 0 <= p_idx < len(self.pstates):
                     target = self.pstates[p_idx]["code"]
-                    try:
-                        with open(MODE_PATH, "w") as f:
-                            f.write(f"locked:{target}\n")
-                    except PermissionError:
-                        run_cmd(f"echo 'locked:{target}' | sudo tee {MODE_PATH} >/dev/null")
+                    if self.telemetry.get("daemon_governs_card", True):
+                        try:
+                            with open(MODE_PATH, "w") as f:
+                                f.write(f"locked:{target}\n")
+                        except PermissionError:
+                            run_cmd(f"echo 'locked:{target}' | sudo tee {MODE_PATH} >/dev/null")
 
-                    daemon_active = "active" in run_cmd("systemctl is-active nouveau-dynclockd 2>/dev/null", timeout=1)
-                    if not daemon_active:
-                        run_cmd("sudo systemctl restart nouveau-dynclockd.service")
+                        daemon_active = "active" in run_cmd("systemctl is-active nouveau-dynclockd 2>/dev/null", timeout=1)
+                        if not daemon_active:
+                            run_cmd("sudo systemctl restart nouveau-dynclockd.service")
 
-                    # Also directly write target to debugfs if accessible
-                    try:
-                        with open(PSTATE_PATH, "w") as f:
-                            f.write(f"{target}\n")
-                    except Exception:
-                        pass
+                    # Also directly write target to active card's debugfs pstate if accessible
+                    for p_node in get_pstate_candidates(self.card):
+                        try:
+                            with open(p_node, "w") as f:
+                                f.write(f"{target}\n")
+                            break
+                        except Exception:
+                            continue
 
                     self.status_msg = f"Locked GPU to P-State [{target}] ({self.pstates[p_idx]['core']} MHz) with thermal protection."
             self.status_color = 1
             self.refresh_data()
 
 def main():
-    include_smm = "--smm-fan" in sys.argv[1:]
-    curses.wrapper(lambda stdscr: NouveauTUI(stdscr, include_smm=include_smm).run())
+    parser = argparse.ArgumentParser(prog="nouveau-tui", description="Interactive TUI for Nouveau GPU performance & telemetry")
+    parser.add_argument("--smm-fan", action="store_true", help="Poll BIOS/SMM platform fan sensors such as dell_smm")
+    parser.add_argument("-c", "--card", default=None, help="Select Nouveau GPU by card name (card1), index (1), or PCI BDF (0000:01:00.0)")
+    args = parser.parse_args()
+    curses.wrapper(lambda stdscr: NouveauTUI(stdscr, include_smm=args.smm_fan, card_selector=args.card).run())
 
 if __name__ == "__main__":
     main()

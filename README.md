@@ -66,6 +66,13 @@ sudo systemctl enable --now nouveau-dynclockd
 # Display live GPU telemetry (P-state, clocks, VRAM, per-client fdinfo, P_est, thermals)
 nouveau-ctrl status
 
+# List all detected Nouveau DRM GPUs (muxless Optimus / multi-GPU)
+nouveau-ctrl cards
+
+# Target a specific detected Nouveau card by DRM name, index, or PCI BDF
+nouveau-ctrl --card card1 status
+nouveau-ctrl --card 0000:01:00.0 set 0f
+
 # Live monitor with rolling ASCII sparklines
 nouveau-ctrl watch -i 1
 
@@ -92,10 +99,12 @@ nouveau-ctrl recover now        # Trigger a one-shot manual GPU reload immediate
 ### TUI Dashboard (`nouveau-tui`)
 ```bash
 nouveau-tui
+nouveau-tui --card card1   # Optional: open directly on a specific Nouveau GPU
 ```
 * **Hotkeys:**
   - `Space` / `Enter`: Lock selected P-state or toggle dynamic governor.
   - `a`: Return to automatic governor mode.
+  - `g`: Open detected Nouveau GPU selector (or show active card info on single-GPU systems).
   - `t` / `-` / `+`: Adjust thermal throttle threshold (50–95 °C).
   - `b` / `l`: Adjust hardware busyness threshold (`BUSY_HIGH_THRESHOLD`) / cycle `LOAD_2D_STATE` (`07`/`0a`/`0f`).
   - `w`: Toggle dev-only automatic wedged-GPU recovery (`AUTO_RECOVER`).

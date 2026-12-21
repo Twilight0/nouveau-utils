@@ -41,6 +41,7 @@ jobs:
           test -x /tmp/nouveau-utils-stage/usr/bin/nouveau-tui
           test -x /tmp/nouveau-utils-stage/usr/bin/nouveau-dynclockd.py
           test -x /tmp/nouveau-utils-stage/usr/bin/nouveau-recover
+          test -f /tmp/nouveau-utils-stage/usr/share/nouveau-utils/nouveau_gpu.py
           test -L /tmp/nouveau-utils-stage/usr/bin/nouveau-dynclockd
           test -f /tmp/nouveau-utils-stage/etc/nouveau-dynclockd.conf
           test -f /tmp/nouveau-utils-stage/usr/lib/systemd/system/nouveau-dynclockd.service
@@ -122,7 +123,7 @@ jobs:
           rpmdev-setuptree
           cp packaging/rpm/nouveau-utils.spec ~/rpmbuild/SPECS/
           cp nouveau-dynclockd.conf nouveau-dynclockd.py nouveau-dynclockd.service \
-             nouveau-ctrl nouveau-tui apps.conf.sample \
+             nouveau-ctrl nouveau-tui nouveau_gpu.py apps.conf.sample \
              nouveau-recover nouveau-recover.service 99-nouveau-recover.rules \
              ~/rpmbuild/SOURCES/
 

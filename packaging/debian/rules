@@ -7,6 +7,7 @@ override_dh_auto_install:
 	install -Dm755 nouveau-tui debian/nouveau-utils/usr/bin/nouveau-tui
 	install -Dm755 nouveau-dynclockd.py debian/nouveau-utils/usr/bin/nouveau-dynclockd.py
 	install -Dm755 nouveau-recover debian/nouveau-utils/usr/bin/nouveau-recover
+	install -Dm644 nouveau_gpu.py debian/nouveau-utils/usr/share/nouveau-utils/nouveau_gpu.py
 	ln -sf nouveau-dynclockd.py debian/nouveau-utils/usr/bin/nouveau-dynclockd
 	install -Dm644 nouveau-dynclockd.conf debian/nouveau-utils/etc/nouveau-dynclockd.conf
 	install -d debian/nouveau-utils/etc/nouveau-dynclockd.d

@@ -13,6 +13,7 @@ Source5:        apps.conf.sample
 Source6:        nouveau-recover
 Source7:        nouveau-recover.service
 Source8:        99-nouveau-recover.rules
+Source9:        nouveau_gpu.py
 
 %{!?_unitdir: %define _unitdir %{_prefix}/lib/systemd/system}
 %{!?_udevrulesdir: %define _udevrulesdir %{_prefix}/lib/udev/rules.d}
@@ -28,11 +29,12 @@ and interactive curses TUI for Nouveau GPU reclocking.
 %install
 rm -rf %{buildroot}
 
-# Binaries
+# Binaries & shared library
 install -Dm755 %{SOURCE3} %{buildroot}%{_bindir}/nouveau-ctrl
 install -Dm755 %{SOURCE4} %{buildroot}%{_bindir}/nouveau-tui
 install -Dm755 %{SOURCE1} %{buildroot}%{_bindir}/nouveau-dynclockd.py
 install -Dm755 %{SOURCE6} %{buildroot}%{_bindir}/nouveau-recover
+install -Dm644 %{SOURCE9} %{buildroot}%{_datadir}/nouveau-utils/nouveau_gpu.py
 ln -sf nouveau-dynclockd.py %{buildroot}%{_bindir}/nouveau-dynclockd
 
 # Configs
@@ -60,6 +62,8 @@ install -Dm644 %{SOURCE8} %{buildroot}%{_udevrulesdir}/99-nouveau-recover.rules
 %{_bindir}/nouveau-dynclockd.py
 %{_bindir}/nouveau-dynclockd
 %{_bindir}/nouveau-recover
+%dir %{_datadir}/nouveau-utils
+%{_datadir}/nouveau-utils/nouveau_gpu.py
 %{_unitdir}/nouveau-dynclockd.service
 %{_unitdir}/nouveau-recover.service
 %{_udevrulesdir}/99-nouveau-recover.rules

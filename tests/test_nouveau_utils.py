@@ -63,7 +63,7 @@ class TestSyntaxAndArchitectureGuards(unittest.TestCase):
     """Verifies syntax, bytecode compilation, and regression invariants across all scripts."""
 
     def test_bytecode_compile_all_scripts(self):
-        for script in ("nouveau-dynclockd.py", "nouveau-ctrl", "nouveau-tui"):
+        for script in ("nouveau_gpu.py", "nouveau-dynclockd.py", "nouveau-ctrl", "nouveau-tui"):
             path = os.path.join(REPO_ROOT, script)
             self.assertTrue(os.path.isfile(path), f"Missing {script}")
             with tempfile.NamedTemporaryFile(suffix=".pyc") as tmp:
@@ -234,7 +234,8 @@ class TestGovernorLogic(unittest.TestCase):
 
         with mock.patch("os.path.exists", side_effect=lambda p: orig_exists(redirect_pci(p))), \
              mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(redirect_pci(p), *a, **kw)):
-            self.dyn.init_pcie_link_protection()
+            # Pass explicit BDF so the test is 100% host-hardware independent (passes on CI without Nouveau)
+            self.dyn.init_pcie_link_protection(pci_bdf="0000:01:00.0")
 
             # Verify ASPM nodes were disabled ("0")
             for node in ("l1_aspm", "l0s_aspm", "clkpm"):
@@ -822,6 +823,235 @@ class TestNouveauCtrlParser(unittest.TestCase):
             with open(param_file, "w") as f:
                 f.write("NvDynClkGov=false\n")
             self.assertFalse(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
+
+
+class TestCardDiscoveryAndSelector(unittest.TestCase):
+    """Tests muxless card1 autodetection, multi-GPU selector, i915 hwmon isolation, and dynamic GPU naming."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ng = load_script_module("nouveau_gpu_test", "nouveau_gpu.py")
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="nouveau-card-test.")
+        self.drm_root = os.path.join(self.tmpdir, "drm")
+        self.pci_root = os.path.join(self.tmpdir, "pci")
+        self.drv_root = os.path.join(self.tmpdir, "drivers")
+        self.debugfs_root = os.path.join(self.tmpdir, "debugfs_dri")
+        self.pci_ids = os.path.join(self.tmpdir, "pci.ids")
+        for d in (self.drm_root, self.pci_root, self.drv_root, self.debugfs_root):
+            os.makedirs(d, exist_ok=True)
+        with open(self.pci_ids, "w") as f:
+            f.write(
+                "10de  NVIDIA Corporation\n"
+                "\t0dcd  GF106M [GeForce GT 555M]\n"
+                "\t1050  GF119M [GeForce GT 520M]\n"
+                "8086  Intel Corporation\n"
+                "\t0116  2nd Generation Core Processor Family Integrated Graphics Controller\n"
+            )
+        self.ng._GPU_NAME_CACHE.clear()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_card(self, card_name, bdf, driver_name, vendor, device, runtime_status="active", hwmon_name=None, temp_mc=None):
+        drv_dir = os.path.join(self.drv_root, driver_name)
+        os.makedirs(drv_dir, exist_ok=True)
+        pci_dev = os.path.join(self.pci_root, bdf)
+        os.makedirs(os.path.join(pci_dev, "power"), exist_ok=True)
+        drv_link = os.path.join(pci_dev, "driver")
+        if not os.path.lexists(drv_link):
+            os.symlink(drv_dir, drv_link)
+        with open(os.path.join(pci_dev, "vendor"), "w") as f:
+            f.write(f"{vendor}\n")
+        with open(os.path.join(pci_dev, "device"), "w") as f:
+            f.write(f"{device}\n")
+        with open(os.path.join(pci_dev, "power", "runtime_status"), "w") as f:
+            f.write(f"{runtime_status}\n")
+        if hwmon_name is not None:
+            hw_dir = os.path.join(pci_dev, "hwmon", "hwmon0")
+            os.makedirs(hw_dir, exist_ok=True)
+            with open(os.path.join(hw_dir, "name"), "w") as f:
+                f.write(f"{hwmon_name}\n")
+            if temp_mc is not None:
+                with open(os.path.join(hw_dir, "temp1_input"), "w") as f:
+                    f.write(f"{temp_mc}\n")
+        card_dir = os.path.join(self.drm_root, card_name)
+        os.makedirs(card_dir, exist_ok=True)
+        os.symlink(pci_dev, os.path.join(card_dir, "device"))
+        return pci_dev
+
+    def test_muxless_card1_autodetect_and_i915_hwmon_isolation(self):
+        """ASUS K53SJ layout: card1=nouveau (0000:01:00.0), card2=i915 (0000:00:02.0), no card0/dri/0."""
+        self._make_card("card1", "0000:01:00.0", "nouveau", "0x10de", "0x1050", hwmon_name="nouveau", temp_mc=54000)
+        self._make_card("card2", "0000:00:02.0", "i915", "0x8086", "0x0116", hwmon_name="i915", temp_mc=39000)
+        # Also create connector symlink card1-VGA-1 to ensure discovery ignores connectors
+        os.makedirs(os.path.join(self.drm_root, "card1-VGA-1"), exist_ok=True)
+
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("no lspci")):
+            cards = self.ng.discover_nouveau_cards(
+                drm_root=self.drm_root,
+                pci_root=self.pci_root,
+                pci_ids_paths=(self.pci_ids,),
+            )
+        self.assertEqual(len(cards), 1)
+        c = cards[0]
+        self.assertEqual(c.card, "card1")
+        self.assertEqual(c.index, 1)
+        self.assertEqual(c.bdf, "0000:01:00.0")
+        self.assertIn("GF119M", c.label)
+        self.assertIn("GT 520M", c.label)
+        self.assertEqual(c.short_label, "GT 520M")
+
+        # Debugfs candidates must target BDF and numeric minor 1 (never dri/0)
+        pstates = self.ng.card_debugfs_candidates(c, "pstate", debugfs_root=self.debugfs_root)
+        self.assertEqual(pstates[0], os.path.join(self.debugfs_root, "0000:01:00.0", "pstate"))
+        self.assertEqual(pstates[1], os.path.join(self.debugfs_root, "1", "pstate"))
+        self.assertNotIn(os.path.join(self.debugfs_root, "0", "pstate"), pstates)
+
+        # Hwmon lookup must find card1 nouveau hwmon and never fall back to i915
+        hw = self.ng.find_card_hwmon_dir(c, drm_root=self.drm_root)
+        self.assertIsNotNone(hw)
+        self.assertIn("card1", hw)
+
+        # Even if only i915 exists on the host (no nouveau card), find_card_hwmon_dir(None) must reject i915
+        i915_only_drm = os.path.join(self.tmpdir, "drm_i915_only")
+        os.makedirs(os.path.join(i915_only_drm, "card0"), exist_ok=True)
+        os.symlink(os.path.join(self.pci_root, "0000:00:02.0"), os.path.join(i915_only_drm, "card0", "device"))
+        self.assertIsNone(self.ng.find_card_hwmon_dir(None, drm_root=i915_only_drm))
+
+    def test_multi_gpu_card_selector_precedence_and_snapshot_isolation(self):
+        """Multi-GPU selection via --card, NOUVEAU_CARD env, CARD= config, plus invalid card error."""
+        self._make_card("card0", "0000:01:00.0", "nouveau", "0x10de", "0x0dcd", hwmon_name="nouveau", temp_mc=50000)
+        self._make_card("card2", "0000:03:00.0", "nouveau", "0x10de", "0x1050", hwmon_name="nouveau", temp_mc=61000)
+
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("no lspci")):
+            cards = self.ng.discover_nouveau_cards(
+                drm_root=self.drm_root,
+                pci_root=self.pci_root,
+                pci_ids_paths=(self.pci_ids,),
+            )
+        self.assertEqual([c.card for c in cards], ["card0", "card2"])
+
+        cfg_file = os.path.join(self.tmpdir, "dynclockd.conf")
+        with open(cfg_file, "w") as f:
+            f.write("CARD=card2\n")
+
+        # Default config CARD=card2 selects card2
+        sel, _, err = self.ng.select_nouveau_card(cards=cards, env={}, config_path=cfg_file)
+        self.assertIsNone(err)
+        self.assertEqual(sel.card, "card2")
+
+        # NOUVEAU_CARD env overrides config
+        sel, _, err = self.ng.select_nouveau_card(cards=cards, env={"NOUVEAU_CARD": "01:00.0"}, config_path=cfg_file)
+        self.assertIsNone(err)
+        self.assertEqual(sel.card, "card0")
+
+        # Explicit selector (short BDF or numeric index) overrides env
+        sel, _, err = self.ng.select_nouveau_card(selector="2", cards=cards, env={"NOUVEAU_CARD": "card0"}, config_path=cfg_file)
+        self.assertIsNone(err)
+        self.assertEqual(sel.card, "card2")
+        sel, _, err = self.ng.select_nouveau_card(selector="03:00.0", cards=cards, env={}, config_path=None)
+        self.assertIsNone(err)
+        self.assertEqual(sel.card, "card2")
+
+        # Invalid explicit selector returns helpful error listing detected cards
+        sel, _, err = self.ng.select_nouveau_card(selector="card9", cards=cards, env={}, config_path=None)
+        self.assertIsNone(sel)
+        self.assertIn("card0", err)
+        self.assertIn("card2", err)
+
+        # Snapshot matching isolates GPU #2 from GPU #1's /run/nouveau snapshot
+        status_gpu0 = {"card": "card0", "pci_bdf": "0000:01:00.0", "mode": "auto"}
+        self.assertTrue(self.ng.snapshot_matches_card(status_gpu0, cards[0]))
+        self.assertFalse(self.ng.snapshot_matches_card(status_gpu0, cards[1]))
+        # Legacy snapshot without card/pci_bdf still matches
+        self.assertTrue(self.ng.snapshot_matches_card({"mode": "auto"}, cards[1]))
+
+    def test_d3cold_suspended_card_skips_lspci_and_pcie_link(self):
+        """D3cold-suspended Optimus dGPU must resolve name via pci.ids without spawning lspci or reading PCIe link."""
+        pci_dev = self._make_card("card1", "0000:01:00.0", "nouveau", "0x10de", "0x1050", runtime_status="suspended")
+        with open(os.path.join(pci_dev, "current_link_speed"), "w") as f:
+            f.write("5.0 GT/s PCIe\n")
+        with open(os.path.join(pci_dev, "current_link_width"), "w") as f:
+            f.write("16\n")
+
+        with mock.patch("subprocess.run", side_effect=AssertionError("must not invoke lspci on D3cold GPU")):
+            cards = self.ng.discover_nouveau_cards(
+                drm_root=self.drm_root,
+                pci_root=self.pci_root,
+                pci_ids_paths=(self.pci_ids,),
+            )
+        self.assertEqual(len(cards), 1)
+        self.assertTrue(cards[0].runtime_suspended)
+        self.assertIn("GT 520M", cards[0].label)
+        self.assertEqual(self.ng.read_card_pcie_link(cards[0]), (None, None))
+
+        # Active card reads PCIe link dynamically from its discovered PCI dir
+        with open(os.path.join(pci_dev, "power", "runtime_status"), "w") as f:
+            f.write("active\n")
+        with open(os.path.join(pci_dev, "max_link_speed"), "w") as f:
+            f.write("5.0 GT/s PCIe\n")
+        with open(os.path.join(pci_dev, "max_link_width"), "w") as f:
+            f.write("16\n")
+        cur, mx = self.ng.read_card_pcie_link(cards[0])
+        self.assertEqual(cur, "5.0 GT/s (Gen2) x16")
+        self.assertEqual(mx, "5.0 GT/s (Gen2) x16")
+
+    def test_dynclockd_card_config_and_status_tagging(self):
+        """nouveau-dynclockd loads CARD= from config and tags /run/nouveau/status with card & pci_bdf."""
+        dyn = load_script_module("dyn_card_cfg", "nouveau-dynclockd.py")
+        cfg_file = os.path.join(self.tmpdir, "nouveau-dynclockd.conf")
+        with open(cfg_file, "w") as f:
+            f.write("CARD=0000:03:00.0\n")
+
+        fake_card = self.ng.CardInfo(
+            card="card2",
+            index=2,
+            bdf="0000:03:00.0",
+            sysfs_dir=os.path.join(self.drm_root, "card2", "device"),
+            pci_dir=os.path.join(self.pci_root, "0000:03:00.0"),
+            label="NVIDIA GF119M [GeForce GT 520M] [10de:1050]",
+            short_label="GT 520M",
+        )
+        snap_dir = os.path.join(self.tmpdir, "run_nouveau")
+        with mock.patch.object(dyn, "CONFIG_PATH", cfg_file), \
+             mock.patch.object(dyn, "SNAPSHOT_DIR", snap_dir), \
+             mock.patch.object(dyn, "STATUS_SNAPSHOT", os.path.join(snap_dir, "status")), \
+             mock.patch.object(dyn, "MODE_PATH", os.path.join(snap_dir, "mode")), \
+             mock.patch.object(dyn.nouveau_gpu, "select_nouveau_card", return_value=(fake_card, [fake_card], None)):
+            cfg = dyn.load_config()
+            self.assertEqual(cfg["CARD"], "0000:03:00.0")
+            self.assertEqual(dyn.active_card.card, "card2")
+            dyn.publish_runtime_telemetry({"mode": "auto"}, runtime_suspended=True)
+
+        status = self.ng.read_status_snapshot(os.path.join(snap_dir, "status"))
+        self.assertEqual(status.get("card"), "card2")
+        self.assertEqual(status.get("pci_bdf"), "0000:03:00.0")
+        self.assertIn("GT 520M", status.get("gpu_name", ""))
+
+    def test_nouveau_ctrl_cards_cli_and_flag(self):
+        """nouveau-ctrl cards lists detected GPUs and --card rejects unknown cards cleanly."""
+        ctrl = load_script_module("ctrl_cards_cli", "nouveau-ctrl")
+        self._make_card("card1", "0000:01:00.0", "nouveau", "0x10de", "0x1050", hwmon_name="nouveau")
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("no lspci")):
+            cards = self.ng.discover_nouveau_cards(
+                drm_root=self.drm_root,
+                pci_root=self.pci_root,
+                pci_ids_paths=(self.pci_ids,),
+            )
+        import io
+        buf = io.StringIO()
+        with mock.patch.object(ctrl, "get_detected_cards", return_value=cards), \
+             mock.patch.object(ctrl, "get_selected_card", return_value=cards[0]), \
+             mock.patch.object(ctrl, "read_status_snapshot", return_value={"card": "card1", "pci_bdf": "0000:01:00.0"}), \
+             mock.patch("sys.stdout", buf):
+            ctrl.cmd_cards(mock.MagicMock())
+        out = buf.getvalue()
+        self.assertIn("card1", out)
+        self.assertIn("0000:01:00.0", out)
+        self.assertIn("GT 520M", out)
+        self.assertIn("governed by nouveau-dynclockd", out)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,16 @@ import socket
 import sys
 import time
 
+for _lib_dir in (
+    os.path.dirname(os.path.realpath(__file__)),
+    "/usr/share/nouveau-utils",
+    "/usr/local/share/nouveau-utils",
+):
+    if _lib_dir and os.path.isdir(_lib_dir) and _lib_dir not in sys.path:
+        sys.path.insert(0, _lib_dir)
+
+import nouveau_gpu
+
 CONFIG_PATH = "/etc/nouveau-dynclockd.conf"
 
 POWER_SUPPLY_BASE = "/sys/class/power_supply"
@@ -39,20 +49,18 @@ MODE_PATH = os.path.join(SNAPSHOT_DIR, "mode")
 
 GPUVA_CANDIDATES = [
     "/sys/kernel/debug/dri/0/gpuva",
-    "/sys/kernel/debug/dri/0000:01:00.0/gpuva",
+    "/sys/kernel/debug/dri/128/gpuva",
 ]
 
 PSTATE_CANDIDATES = [
     "/sys/kernel/debug/dri/0/pstate",
-    "/sys/kernel/debug/dri/0000:01:00.0/pstate",
     "/sys/kernel/debug/dri/128/pstate",
 ]
 CLIENTS_CANDIDATES = [
     "/sys/kernel/debug/dri/0/clients",
-    "/sys/kernel/debug/dri/0000:01:00.0/clients",
     "/sys/kernel/debug/dri/128/clients",
 ]
-HWMON_TEMP_GLOB = "/sys/class/drm/card0/device/hwmon/hwmon*/temp1_input"
+HWMON_TEMP_GLOB = "/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input"
 
 # Desktop compositors, browsers, IDEs, terminals, media players, GTK4/Qt6 desktop apps,
 # and background daemons that hold /dev/dri open without needing 900 MHz DDR3 (0f).
@@ -123,6 +131,7 @@ MONITORED_APPS = {
 }
 
 DEFAULT_CONFIG = {
+    "CARD": "auto",
     "THROTTLE_TEMP": 80,
     "THROTTLE_HYST": 5,
     "POLL_INTERVAL": 1.0,
@@ -150,9 +159,46 @@ prev_app_ticks = 0
 prev_client_ticks = {}
 prev_irq_count = 0
 prev_irq_time = 0.0
+active_card = None
 active_pstate_path = None
 active_clients_path = None
 thermal_throttled = False
+
+
+def get_active_card(refresh=False):
+    """Lazily resolves the target Nouveau CardInfo based on config['CARD'] / env."""
+    global active_card, nouveau_pci_dev_dir, sysfs_telemetry_dir
+    if not refresh and active_card is not None:
+        return active_card
+    selector = config.get("CARD", "auto")
+    card, _, err = nouveau_gpu.select_nouveau_card(selector=selector, config_path=None)
+    if err and selector and str(selector).strip().lower() != "auto":
+        print(f"Warning: {err}", file=sys.stderr)
+    active_card = card
+    if card is not None:
+        nouveau_pci_dev_dir = card.sysfs_dir
+        sysfs_telemetry_dir = None
+    return active_card
+
+
+def get_pstate_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "pstate")
+
+
+def get_clients_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "clients")
+
+
+def get_gpuva_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "gpuva")
+
+
+def get_state_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "state")
 
 
 def is_desktop_client(cmd_name):
@@ -255,6 +301,9 @@ def load_config():
                                 new_cfg[k] = v
                         elif k in ("BATTERY_CAP", "DISPLAY_120HZ_FLOOR", "ALLOW_OC_10"):
                             new_cfg[k] = v.lower() not in ("0", "false", "no", "off")
+                        elif k == "CARD":
+                            cv = v.strip().strip("\"'")
+                            new_cfg[k] = cv if cv else "auto"
                         elif k == "PROFILES_DIR":
                             new_cfg[k] = v
                         elif k == "LOCKED_STATE":
@@ -265,7 +314,10 @@ def load_config():
                                 new_cfg[k] = ""
         except Exception as e:
             print(f"Warning: Could not read {CONFIG_PATH}: {e}", file=sys.stderr)
+    prev_card = config.get("CARD", "auto")
     config = new_cfg
+    if new_cfg.get("CARD", "auto") != prev_card:
+        get_active_card(refresh=True)
     app_profiles = load_app_profiles()
     return config
 
@@ -309,10 +361,11 @@ def wait_for_pstate_node(timeout=15):
     global active_pstate_path, active_clients_path
     start_time = time.time()
     while time.time() - start_time < timeout:
-        for p in PSTATE_CANDIDATES:
+        card = get_active_card(refresh=True)
+        for p in get_pstate_candidates(card):
             if os.path.exists(p):
                 active_pstate_path = p
-                active_clients_path = find_active_node(CLIENTS_CANDIDATES)
+                active_clients_path = find_active_node(get_clients_candidates(card))
                 return True
         time.sleep(0.5)
     return False
@@ -332,16 +385,15 @@ def get_current_pstate():
     return None
 
 
-def get_gpu_temp():
-    """Reads real-time GPU core temperature in degrees Celsius."""
-    for p in glob.glob(HWMON_TEMP_GLOB):
-        try:
-            with open(p, "r") as f:
-                val = f.read().strip()
-                if val.isdigit():
-                    return float(val) / 1000.0
-        except Exception:
-            pass
+def get_gpu_temp(card=None):
+    """Reads real-time GPU core temperature in degrees Celsius (strictly Nouveau hwmon)."""
+    c = card if card is not None else get_active_card()
+    hwmon_dir = nouveau_gpu.find_card_hwmon_dir(c)
+    if not hwmon_dir:
+        return None
+    val = nouveau_gpu.read_sysfs(os.path.join(hwmon_dir, "temp1_input"))
+    if val and val.isdigit():
+        return float(val) / 1000.0
     return None
 
 
@@ -458,8 +510,10 @@ def get_active_display_info(cached_info=None, force_state_read=True):
     max_refresh_hz = 0
     display_active = False
 
-    # Check DPMS status across card0 connectors (lockless sysfs, ~0.3ms)
-    for p in glob.glob("/sys/class/drm/card0-*/dpms"):
+    # Check DPMS status across the active Nouveau card's connectors (lockless sysfs, ~0.3ms)
+    card = get_active_card()
+    card_name = card.card if card else "card0"
+    for p in glob.glob(f"/sys/class/drm/{card_name}-*/dpms"):
         try:
             with open(p, "r") as f:
                 if f.read().strip() == "On":
@@ -477,11 +531,11 @@ def get_active_display_info(cached_info=None, force_state_read=True):
         return cached_info[0], cached_info[1], display_active
 
     # Query active CRTC modes from kernel DRM atomic state in debugfs.
-    # IMPORTANT: Do NOT call os.open('/dev/dri/card0') in a polling loop!
-    # Every open()/close() on /dev/dri/card0 invokes nouveau_drm_open() ->
+    # IMPORTANT: Do NOT call os.open('/dev/dri/cardN') in a polling loop!
+    # Every open()/close() on the Nouveau DRM fd invokes nouveau_drm_open() ->
     # nouveau_vmm_init() -> g84_bar_flush(), allocating and tearing down
     # full GPU page tables and hammering BAR1 on every poll tick.
-    for state_path in ("/sys/kernel/debug/dri/0/state", "/sys/kernel/debug/dri/0000:01:00.0/state"):
+    for state_path in get_state_candidates(card):
         if not os.path.exists(state_path):
             continue
         try:
@@ -516,19 +570,26 @@ def get_active_display_info(cached_info=None, force_state_read=True):
 _SAVED_PCI_STATE = None
 
 
-def init_pcie_link_protection():
+def init_pcie_link_protection(pci_bdf=None):
     """
-    Disables PCIe ASPM L0s/L1 on the NVIDIA GPU link (00:01.0 -> 01:00.0) so
+    Disables PCIe ASPM L0s/L1 on the discovered Nouveau GPU link so
     Root Port ASPM transitions cannot collide with GPU clock/link state changes,
     and snapshots valid BAR/MSI registers for instant self-healing if a bus reset occurs.
     """
     global _SAVED_PCI_STATE
     import struct
 
+    card = get_active_card() if pci_bdf is None else None
+    bdf = pci_bdf or (card.bdf if card else None)
+    if not bdf:
+        return
+    if card is not None and nouveau_gpu.is_card_runtime_suspended(card):
+        return
+
     for aspm_node in (
-        "/sys/bus/pci/devices/0000:01:00.0/link/l1_aspm",
-        "/sys/bus/pci/devices/0000:01:00.0/link/l0s_aspm",
-        "/sys/bus/pci/devices/0000:01:00.0/link/clkpm",
+        f"/sys/bus/pci/devices/{bdf}/link/l1_aspm",
+        f"/sys/bus/pci/devices/{bdf}/link/l0s_aspm",
+        f"/sys/bus/pci/devices/{bdf}/link/clkpm",
     ):
         if os.path.exists(aspm_node):
             try:
@@ -537,8 +598,8 @@ def init_pcie_link_protection():
             except Exception:
                 pass
 
-    cfg_path = "/sys/bus/pci/devices/0000:01:00.0/config"
-    res_path = "/sys/bus/pci/devices/0000:01:00.0/resource"
+    cfg_path = f"/sys/bus/pci/devices/{bdf}/config"
+    res_path = f"/sys/bus/pci/devices/{bdf}/resource"
     if not os.path.exists(cfg_path) or not os.path.exists(res_path):
         return
 
@@ -567,6 +628,7 @@ def init_pcie_link_protection():
                 msi_data = 0x0021
                 msi_ctrl |= 0x0001
             _SAVED_PCI_STATE = {
+                "bdf": bdf,
                 "bars": bars,
                 "msi_ctrl": msi_ctrl | 0x0001,
                 "msi_addr_lo": msi_addr_lo,
@@ -577,16 +639,22 @@ def init_pcie_link_protection():
         pass
 
 
-def check_and_heal_pcie_config():
+def check_and_heal_pcie_config(pci_bdf=None):
     """
-    Checks if a PCIe hot reset wiped 0000:01:00.0's Command/BAR/MSI registers
+    Checks if a PCIe hot reset wiped the active Nouveau GPU's Command/BAR/MSI registers
     (which causes MMIO reads to return 0xffffffff and hangs the desktop).
     If wiped, restores BARs, MSI, Command (0x0407 with DisINTx+), and rearms MSI (0x704=0xff).
     """
     if not _SAVED_PCI_STATE:
         return False
     import struct
-    cfg_path = "/sys/bus/pci/devices/0000:01:00.0/config"
+    bdf = pci_bdf or _SAVED_PCI_STATE.get("bdf")
+    if not bdf:
+        card = get_active_card()
+        bdf = card.bdf if card else None
+    if not bdf:
+        return False
+    cfg_path = f"/sys/bus/pci/devices/{bdf}/config"
     try:
         with open(cfg_path, "rb") as f:
             hdr = f.read(0x28)
@@ -621,22 +689,24 @@ def check_and_heal_pcie_config():
             f.seek(0x704)
             f.write(b"\xff")
 
-        # Also restore HDMI audio companion 0000:01:00.1 if present
-        aud_cfg = "/sys/bus/pci/devices/0000:01:00.1/config"
-        aud_res = "/sys/bus/pci/devices/0000:01:00.1/resource"
-        if os.path.exists(aud_cfg) and os.path.exists(aud_res):
-            with open(aud_res, "r") as rf:
-                first_line = rf.readline().strip().split()
-            if len(first_line) >= 3:
-                aud_bar0 = int(first_line[0], 16) & 0xFFFFFFF0
-                if aud_bar0:
-                    with open(aud_cfg, "r+b", buffering=0) as af:
-                        af.seek(0x10)
-                        af.write(struct.pack("<I", aud_bar0))
-                        af.seek(0x04)
-                        af.write(struct.pack("<H", 0x0006))
+        # Also restore HDMI audio companion function .1 on the same slot if present
+        if bdf.endswith(".0"):
+            aud_bdf = bdf[:-1] + "1"
+            aud_cfg = f"/sys/bus/pci/devices/{aud_bdf}/config"
+            aud_res = f"/sys/bus/pci/devices/{aud_bdf}/resource"
+            if os.path.exists(aud_cfg) and os.path.exists(aud_res):
+                with open(aud_res, "r") as rf:
+                    first_line = rf.readline().strip().split()
+                if len(first_line) >= 3:
+                    aud_bar0 = int(first_line[0], 16) & 0xFFFFFFF0
+                    if aud_bar0:
+                        with open(aud_cfg, "r+b", buffering=0) as af:
+                            af.seek(0x10)
+                            af.write(struct.pack("<I", aud_bar0))
+                            af.seek(0x04)
+                            af.write(struct.pack("<H", 0x0006))
 
-        print("[!] PCIe link reset detected on 0000:01:00.0! Restored BARs, MSI, and Command registers live.")
+        print(f"[!] PCIe link reset detected on {bdf}! Restored BARs, MSI, and Command registers live.")
         sys.stdout.flush()
         return True
     except Exception as e:
@@ -673,17 +743,14 @@ MAXWELL1_PCI_DEVID_MAX = 0x13FF
 
 
 def find_nouveau_pci_dir():
-    """Finds /sys/class/drm/card*/device bound to the nouveau driver without waking the GPU."""
+    """Finds /sys/class/drm/card*/device bound to the active Nouveau card without waking the GPU."""
     global nouveau_pci_dev_dir
+    card = get_active_card()
+    if card and os.path.isdir(card.sysfs_dir):
+        nouveau_pci_dev_dir = card.sysfs_dir
+        return nouveau_pci_dev_dir
     if nouveau_pci_dev_dir and os.path.isdir(nouveau_pci_dev_dir):
         return nouveau_pci_dev_dir
-    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
-        try:
-            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
-                nouveau_pci_dev_dir = os.path.dirname(drv_link)
-                return nouveau_pci_dev_dir
-        except OSError:
-            continue
     return None
 
 
@@ -693,14 +760,7 @@ def is_gpu_runtime_suspended(pci_dev_dir=None):
     Reading power/runtime_status never wakes a runtime-suspended Optimus dGPU.
     """
     d = pci_dev_dir if pci_dev_dir is not None else find_nouveau_pci_dir()
-    if not d:
-        return False
-    status_path = os.path.join(d, "power", "runtime_status")
-    try:
-        with open(status_path, "r") as f:
-            return f.read().strip().lower() == "suspended"
-    except OSError:
-        return False
+    return nouveau_gpu.is_card_runtime_suspended(d)
 
 
 def is_kernel_dynclk_gov_active(config_param_path="/sys/module/nouveau/parameters/config", pci_dev_dir=None):
@@ -744,8 +804,14 @@ def is_kernel_dynclk_gov_active(config_param_path="/sys/module/nouveau/parameter
 
 
 def find_sysfs_telemetry_dir():
-    """Finds /sys/class/drm/card*/device containing gpu_busy_percent."""
+    """Finds the active Nouveau card's sysfs device dir containing gpu_busy_percent."""
     global sysfs_telemetry_dir
+    card = get_active_card()
+    if card is not None:
+        if os.path.exists(os.path.join(card.sysfs_dir, "gpu_busy_percent")):
+            sysfs_telemetry_dir = card.sysfs_dir
+            return card.sysfs_dir
+        return None
     if sysfs_telemetry_dir and os.path.exists(os.path.join(sysfs_telemetry_dir, "gpu_busy_percent")):
         return sysfs_telemetry_dir
     for p in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent")):
@@ -794,10 +860,12 @@ def get_gpu_interrupt_rate(now):
     """
     global prev_irq_count, prev_irq_time
     irq_rate = 0.0
+    card = get_active_card()
+    bdf = card.bdf if card else None
     try:
         with open("/proc/interrupts", "r") as f:
             for line in f:
-                if "nvkm" in line or "0000:01:00.0" in line:
+                if "nvkm" in line or (bdf and bdf in line):
                     parts = line.split(":")[1].split()
                     total_counts = 0
                     for p in parts:
@@ -988,7 +1056,7 @@ def set_pstate(target_state, reason=None):
 def read_gpuva_mapped_mib():
     """Sums mapped GPU-VA ranges from debugfs (root-only). Returns MiB or None."""
     import re as _re
-    for node in GPUVA_CANDIDATES:
+    for node in get_gpuva_candidates():
         try:
             with open(node, "r") as f:
                 raw = f.read()
@@ -1100,10 +1168,16 @@ def publish_runtime_telemetry(status_dict, runtime_suspended=False):
                 os.chmod(tmp, 0o644)
                 os.replace(tmp, VRAM_SNAPSHOT)
 
-        # 5. Status file
+        # 5. Status file (tag with governed card/BDF so multi-GPU CLI/TUI never mixes snapshots)
+        card = active_card
+        out_status = dict(status_dict)
+        if card is not None:
+            out_status.setdefault("card", card.card)
+            out_status.setdefault("pci_bdf", card.bdf)
+            out_status.setdefault("gpu_name", card.label)
         tmp = STATUS_SNAPSHOT + ".tmp"
         with open(tmp, "w") as f:
-            for k, v in status_dict.items():
+            for k, v in out_status.items():
                 f.write(f"{k}={v}\n")
             f.write(f"updated={int(time.time())}\n")
         os.chmod(tmp, 0o644)
@@ -1144,6 +1218,7 @@ def main():
     signal.signal(signal.SIGHUP, handle_sighup)
 
     load_config()
+    target_card = get_active_card(refresh=True)
     init_pcie_link_protection()
     battery_throttled = False
     uevent_mon = UeventMonitor()
@@ -1154,8 +1229,10 @@ def main():
     disp_clk, disp_ref, disp_active = disp_info
     init_idle = get_effective_idle_state(disp_info)
 
+    gpu_desc = f"{target_card.card} [{target_card.bdf}] — {target_card.label}" if target_card else "auto (waiting for Nouveau DRM)"
     print("================================================================================")
-    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor (v2.7.0)")
+    print(" 🚀 Nouveau Dynamic Frequency & P-State Governor")
+    print(f" • Target GPU:         {gpu_desc}")
     print(f" • Configured Idle:    {config['IDLE_STATE']}")
     print(f" • Effective Floor:    {init_idle} (Display: {disp_clk/1000:.1f} MHz dot clk, {disp_ref} Hz)")
     print(f" • 120 Hz Floor Guard: {'Enabled (clamps to 07)' if config['DISPLAY_120HZ_FLOOR'] else 'Disabled'}")
@@ -1170,6 +1247,9 @@ def main():
     if not wait_for_pstate_node(15):
         print("Error: pstate node did not appear within 15s. Nouveau driver not loaded or debugfs not mounted?", file=sys.stderr)
         sys.exit(1)
+
+    if _SAVED_PCI_STATE is None:
+        init_pcie_link_protection()
 
     kernel_gov_active = is_kernel_dynclk_gov_active()
     if kernel_gov_active:

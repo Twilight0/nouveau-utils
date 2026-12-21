@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-nouveau-ctrl — CLI management tool for Nouveau Fermi GPU reclocking & telemetry
+nouveau-ctrl — CLI management tool for Nouveau GPU reclocking & telemetry
 Usage:
-  nouveau-ctrl status
-  nouveau-ctrl set <03|07|0f|10|auto>
+  nouveau-ctrl [--card <cardN|BDF>] status
+  nouveau-ctrl [--card <cardN|BDF>] set <03|07|0f|10|auto> [--persist]
+  nouveau-ctrl cards
   nouveau-ctrl set_throttle_temp <temp>
   nouveau-ctrl daemon [start|stop|status|restart|enable|disable|reload]
   nouveau-ctrl recover [status|enable|disable|now]
-  nouveau-ctrl watch [-i SECONDS]
+  nouveau-ctrl [--card <cardN|BDF>] watch [-i SECONDS]
 """
 import argparse
 from collections import deque
@@ -20,90 +21,112 @@ import subprocess
 import sys
 import time
 
+for _lib_dir in (
+    os.path.dirname(os.path.realpath(__file__)),
+    "/usr/share/nouveau-utils",
+    "/usr/local/share/nouveau-utils",
+):
+    if _lib_dir and os.path.isdir(_lib_dir) and _lib_dir not in sys.path:
+        sys.path.insert(0, _lib_dir)
+
+import nouveau_gpu
+
+# Legacy fallback candidate lists (active paths are computed lazily per selected card)
 PSTATE_CANDIDATES = [
     "/sys/kernel/debug/dri/0/pstate",
-    "/sys/kernel/debug/dri/0000:01:00.0/pstate",
     "/sys/kernel/debug/dri/128/pstate",
 ]
 CLIENTS_CANDIDATES = [
     "/sys/kernel/debug/dri/0/clients",
-    "/sys/kernel/debug/dri/0000:01:00.0/clients",
     "/sys/kernel/debug/dri/128/clients",
 ]
-HWMON_GLOB = "/sys/class/drm/card0/device/hwmon/hwmon*/"
+HWMON_GLOB = "/sys/class/drm/card*/device/hwmon/hwmon*/"
 CONFIG_PATH = "/etc/nouveau-dynclockd.conf"
 RECOVER_CONF_PATH = "/etc/nouveau-recover.conf"
 RECOVER_BIN = "/usr/bin/nouveau-recover"
 POWER_SUPPLY_BASE = "/sys/class/power_supply"
-UNSAFE_SMM_HWMON_DRIVERS = {"dell_smm", "i8k"}
+UNSAFE_SMM_HWMON_DRIVERS = nouveau_gpu.UNSAFE_SMM_HWMON_DRIVERS
 _CACHED_DMESG_TOTAL_MIB = None
+_SELECTED_CARD = None
+_DETECTED_CARDS = None
+_CARD_SELECTOR = None
 VRAM_DEBUGFS_CANDIDATES = [
     "/sys/kernel/debug/dri/0/ttm_vram",
-    "/sys/kernel/debug/dri/0000:01:00.0/ttm_vram",
     "/sys/kernel/debug/dri/0/vram_mm",
     "/sys/kernel/debug/dri/0/gem_objects",
     "/sys/kernel/debug/dri/0/gpuva",
-    "/sys/kernel/debug/dri/0000:01:00.0/gpuva",
 ]
 
-PSTATE_LABELS = {
-    "03": "P12 Low-Power Standby / Idle",
-    "07": "P8  Standard 2D Desktop",
-    "08": "P8  Standard 2D Desktop",
-    "0f": "P0  Full 3D Performance",
-    "10": "OC  Boost / Overclock",
-}
-PSTATE_WATTS = {
-    "03": 4.2,
-    "07": 8.5,
-    "0a": 19.5,
-    "0f": 38.0,
-    "10": 46.5,
-}
-SPARK_CHARS = " ▂▃▄▅▆▇█"
+PSTATE_LABELS = dict(nouveau_gpu.PSTATE_LABELS)
+PSTATE_WATTS = dict(nouveau_gpu.PSTATE_WATTS)
+SPARK_CHARS = nouveau_gpu.SPARK_CHARS
 
 
 def render_sparkline(samples, min_val=0.0, max_val=100.0, width=20):
-    """Render a compact ASCII/Unicode block sparkline for recent numeric samples."""
-    vals = list(samples)[-width:]
-    if not vals:
-        return ""
-    span = max_val - min_val
-    if span <= 0:
-        span = 1.0
-    out = []
-    for v in vals:
-        norm = (v - min_val) / span
-        idx = max(0, min(7, int(round(norm * 7))))
-        out.append(SPARK_CHARS[idx])
-    return "".join(out)
+    return nouveau_gpu.render_sparkline(samples, min_val=min_val, max_val=max_val, width=width)
 
 
 def estimate_power_watts(active_id):
-    """Estimate board power draw in Watts from active P-state."""
-    if not active_id:
-        return None
-    return PSTATE_WATTS.get(str(active_id).lower())
+    return nouveau_gpu.estimate_power_watts(active_id)
 
 
 def read_status_snapshot(snapshot_path="/run/nouveau/status"):
-    """Read /run/nouveau/status into a dict of key -> value strings."""
-    data = {}
-    try:
-        if os.path.exists(snapshot_path):
-            with open(snapshot_path, "r") as f:
-                for line in f:
-                    if "=" in line:
-                        k, v = line.strip().split("=", 1)
-                        data[k.strip()] = v.strip()
-    except Exception:
-        pass
-    return data
+    return nouveau_gpu.read_status_snapshot(snapshot_path)
 
 
 def get_snapshot_field(key, snapshot_path="/run/nouveau/status"):
-    """Read a single key from /run/nouveau/status if present."""
-    return read_status_snapshot(snapshot_path).get(key)
+    return nouveau_gpu.get_snapshot_field(key, snapshot_path)
+
+
+def configure_card(selector=None):
+    """Resolves and stores the selected Nouveau card (exits with helpful error on bad --card)."""
+    global _SELECTED_CARD, _DETECTED_CARDS, _CARD_SELECTOR
+    _CARD_SELECTOR = selector
+    card, all_cards, err = nouveau_gpu.select_nouveau_card(selector=selector, config_path=CONFIG_PATH)
+    _DETECTED_CARDS = all_cards
+    if err:
+        print(f"[!] {err}", file=sys.stderr)
+        sys.exit(1)
+    _SELECTED_CARD = card
+    return card
+
+
+def get_selected_card(refresh=False):
+    """Lazily returns the active CardInfo (never probed at import time)."""
+    global _SELECTED_CARD, _DETECTED_CARDS
+    if not refresh and _SELECTED_CARD is not None:
+        return _SELECTED_CARD
+    card, all_cards, _ = nouveau_gpu.select_nouveau_card(selector=_CARD_SELECTOR, config_path=CONFIG_PATH)
+    _SELECTED_CARD = card
+    _DETECTED_CARDS = all_cards
+    return card
+
+
+def get_detected_cards(refresh=False):
+    global _DETECTED_CARDS
+    if refresh or _DETECTED_CARDS is None:
+        _DETECTED_CARDS = nouveau_gpu.discover_nouveau_cards()
+    return _DETECTED_CARDS
+
+
+def get_pstate_candidates(card=None):
+    c = card if card is not None else get_selected_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "pstate")
+
+
+def get_clients_candidates(card=None):
+    c = card if card is not None else get_selected_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "clients")
+
+
+def get_vram_candidates(card=None):
+    c = card if card is not None else get_selected_card()
+    return nouveau_gpu.card_vram_debugfs_candidates(c)
+
+
+def snapshot_matches_selected_card(card=None, snapshot_path="/run/nouveau/status"):
+    c = card if card is not None else get_selected_card()
+    return nouveau_gpu.snapshot_matches_card(read_status_snapshot(snapshot_path), c)
 
 
 def snapshot_is_synced(
@@ -244,11 +267,7 @@ def read_privileged_file(paths, bypass_snapshot=False):
 
 def read_sysfs(path):
     """Reads standard world-readable sysfs nodes."""
-    try:
-        with open(path, "r") as f:
-            return f.read().strip()
-    except Exception:
-        return None
+    return nouveau_gpu.read_sysfs(path)
 
 def get_config_throttle_temp():
     """Reads configured thermal throttle temperature from config file."""
@@ -315,49 +334,32 @@ def set_auto_recover_enabled(enabled, conf_path=None):
         except Exception:
             return False
 
-def find_nouveau_sysfs_dir():
-    """Finds /sys/class/drm/card*/device bound to the nouveau driver without waking the GPU."""
-    for drv_link in sorted(glob.glob("/sys/class/drm/card[0-9]*/device/driver")):
-        try:
-            if os.path.basename(os.path.realpath(drv_link)) == "nouveau":
-                return os.path.dirname(drv_link)
-        except OSError:
-            continue
-    return None
+def find_nouveau_sysfs_dir(card=None):
+    """Finds /sys/class/drm/card*/device bound to the selected Nouveau card without waking the GPU."""
+    c = card if card is not None else get_selected_card()
+    if c is not None:
+        return c.sysfs_dir
+    cards = nouveau_gpu.discover_nouveau_cards(resolve_names=False)
+    return cards[0].sysfs_dir if cards else None
 
 
 def is_gpu_runtime_suspended(sysfs_dir=None):
     """Returns True if the Nouveau PCI device is in runtime-PM D3cold/suspended state."""
     d = sysfs_dir if sysfs_dir is not None else find_nouveau_sysfs_dir()
-    if not d:
-        return False
-    status = read_sysfs(os.path.join(d, "power", "runtime_status"))
-    return bool(status and status.strip().lower() == "suspended")
+    return nouveau_gpu.is_card_runtime_suspended(d)
 
 
 def parse_clock_kv(raw):
-    """Parses 'gpc:<kHz> mem:<kHz>' from nouveau-dkms 0039 sysfs nodes into MHz dict."""
-    if not raw:
-        return None
-    out = {}
-    for tok in raw.strip().split():
-        if ":" in tok:
-            k, v = tok.split(":", 1)
-            try:
-                khz = int(v)
-                out[k] = khz // 1000 if khz >= 10000 else khz
-            except ValueError:
-                pass
-    return out if out else None
+    return nouveau_gpu.parse_clock_kv(raw)
 
 
-def get_sysfs_clock_telemetry(sysfs_dir=None):
+def get_sysfs_clock_telemetry(sysfs_dir=None, card=None):
     """
     Reads unprivileged nouveau-dkms sysfs telemetry (patches 0006 + 0039):
     gpu_clock, gpu_clock_measured, gpu_pstate, gpu_busy_percent, gpu_busy_signals.
     Skips reads when the dGPU is runtime-suspended (Optimus D3cold).
     """
-    d = sysfs_dir if sysfs_dir is not None else find_nouveau_sysfs_dir()
+    d = sysfs_dir if sysfs_dir is not None else find_nouveau_sysfs_dir(card=card)
     if not d:
         return {}
     if is_gpu_runtime_suspended(d):
@@ -382,89 +384,21 @@ def get_sysfs_clock_telemetry(sysfs_dir=None):
     return data
 
 
-def get_pstates_data(bypass_snapshot=False):
-    raw = read_privileged_file(PSTATE_CANDIDATES, bypass_snapshot=bypass_snapshot)
-    if not raw:
-        return {}, None, None
+def get_pstates_data(bypass_snapshot=False, card=None):
+    c = card if card is not None else get_selected_card()
+    use_bypass = bypass_snapshot or (not snapshot_matches_selected_card(c))
+    raw = read_privileged_file(get_pstate_candidates(c), bypass_snapshot=use_bypass)
+    return nouveau_gpu.parse_pstates_text(raw, labels=PSTATE_LABELS)
 
-    states = {}
-    active_state_id = None
-    live_clock = None
 
-    for line in raw.splitlines():
-        line_str = line.strip()
-        if not line_str:
-            continue
-
-        # Check for live operating clock line (e.g., "AC: core 202 MHz memory 324 MHz")
-        if line_str.startswith("AC:") or line_str.startswith("DC:") or line_str.startswith("none:") or line_str.startswith("--:"):
-            m_live = re.match(
-                r"(?:AC|DC|none|--):\s*core\s+(?:(\d+)-)?(\d+)\s*MHz(?:\s*shader\s+(?:(\d+)-)?(\d+)\s*MHz)?\s*memory\s+(?:(\d+)-)?(\d+)\s*MHz",
-                line_str,
-            )
-            if m_live:
-                core = int(m_live.group(2))
-                shader = int(m_live.group(4)) if m_live.group(4) else core * 2
-                mem = int(m_live.group(6))
-                live_clock = {"core": core, "shader": shader, "memory": mem, "raw": line_str}
-            continue
-
-        # Match performance state entries including cstep min-max ranges:
-        # "0f: core 162-712 MHz [shader 1250 MHz] memory 324 MHz [AC DC *]"
-        m_state = re.match(
-            r"(\w+):\s*core\s+(?:(\d+)-)?(\d+)\s*MHz(?:\s*shader\s+(?:(\d+)-)?(\d+)\s*MHz)?\s*memory\s+(?:(\d+)-)?(\d+)\s*MHz(.*)",
-            line_str,
-        )
-        if m_state:
-            st_id = m_state.group(1)
-            core_min = int(m_state.group(2)) if m_state.group(2) else None
-            core = int(m_state.group(3))
-            shader = int(m_state.group(5)) if m_state.group(5) else core * 2
-            mem_min = int(m_state.group(6)) if m_state.group(6) else None
-            mem = int(m_state.group(7))
-            flags = m_state.group(8).strip() if m_state.group(8) else ""
-
-            is_active = "*" in flags
-            if is_active:
-                active_state_id = st_id
-
-            entry = {
-                "id": st_id,
-                "core": core,
-                "shader": shader,
-                "memory": mem,
-                "flags": flags,
-                "active": is_active,
-                "label": PSTATE_LABELS.get(st_id, "Performance Level"),
-            }
-            if core_min is not None:
-                entry["core_min"] = core_min
-            if mem_min is not None:
-                entry["memory_min"] = mem_min
-            states[st_id] = entry
-
-    if not active_state_id and live_clock:
-        for st_id, s in states.items():
-            if s["core"] == live_clock["core"] and s["memory"] == live_clock["memory"]:
-                active_state_id = st_id
-                s["active"] = True
-                break
-
-    return states, active_state_id, live_clock
-
-def get_hwmon_data(include_smm=False):
-    if is_gpu_runtime_suspended():
+def get_hwmon_data(include_smm=False, card=None):
+    c = card if card is not None else get_selected_card()
+    if is_gpu_runtime_suspended(c.sysfs_dir if c else None):
         return {"runtime_suspended": True}
-    base_dirs = glob.glob(HWMON_GLOB)
-    if not base_dirs:
-        for p in glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/"):
-            if (read_sysfs(os.path.join(p, "name")) or "").strip() == "nouveau":
-                base_dirs = [p]
-                break
+    base = nouveau_gpu.find_card_hwmon_dir(c)
     data = {}
-    
-    if base_dirs:
-        base = base_dirs[0]
+
+    if base:
         # Temperature
         raw_temp = read_sysfs(os.path.join(base, "temp1_input"))
         if raw_temp and raw_temp.isdigit():
@@ -504,19 +438,10 @@ def get_hwmon_data(include_smm=False):
 
     return data
 
-def get_pcie_data():
-    dev_path = "/sys/bus/pci/devices/0000:01:00.0/"
-    cur_spd = read_sysfs(os.path.join(dev_path, "current_link_speed"))
-    cur_wid = read_sysfs(os.path.join(dev_path, "current_link_width"))
-    max_spd = read_sysfs(os.path.join(dev_path, "max_link_speed"))
-    max_wid = read_sysfs(os.path.join(dev_path, "max_link_width"))
-    if cur_spd and cur_wid:
-        gen_cur = " (Gen1)" if "2.5" in cur_spd else (" (Gen2)" if "5.0" in cur_spd else (" (Gen3)" if "8.0" in cur_spd else ""))
-        gen_max = " (Gen1)" if max_spd and "2.5" in max_spd else (" (Gen2)" if max_spd and "5.0" in max_spd else (" (Gen3)" if max_spd and "8.0" in max_spd else ""))
-        cur_str = f"{cur_spd.replace(' PCIe', '')}{gen_cur} x{cur_wid}"
-        max_str = f"{max_spd.replace(' PCIe', '')}{gen_max} x{max_wid}" if (max_spd and max_wid) else ""
-        return cur_str, max_str
-    return None, None
+
+def get_pcie_data(card=None):
+    c = card if card is not None else get_selected_card()
+    return nouveau_gpu.read_card_pcie_link(c)
 
 def get_daemon_status():
     try:
@@ -562,37 +487,40 @@ def get_power_source(snapshot_path="/run/nouveau/status"):
     except Exception:
         return "UNKNOWN"
 
-def get_vram_data(pstate_raw=None):
+def get_vram_data(pstate_raw=None, card=None):
     """Returns VRAM usage from daemon snapshot or patched pstate first; avoids spawning
     journalctl or sudo debugfs probes unless those fast sources are unavailable."""
     global _CACHED_DMESG_TOTAL_MIB
+    c = card if card is not None else get_selected_card()
+    snap_ok = snapshot_matches_selected_card(c)
     total_mib = None
     used_mib = None
     source = None
-    try:
-        # Governor-published snapshot (world-readable, works as user, <0.1ms)
-        snap = "/run/nouveau/vram"
-        if os.path.exists(snap) and (time.time() - os.path.getmtime(snap)) < 15:
-            vals = {}
-            with open(snap, "r") as f:
-                for line in f:
-                    if "=" in line:
-                        k, v = line.strip().split("=", 1)
-                        vals[k.strip()] = v.strip()
-            if "used_mib" in vals:
-                used_mib = float(vals["used_mib"])
-                source = "daemon"
-            if "total_mib" in vals:
-                try:
-                    total_mib = int(float(vals["total_mib"]))
-                except ValueError:
-                    pass
-    except Exception:
-        pass
+    if snap_ok:
+        try:
+            # Governor-published snapshot (world-readable, works as user, <0.1ms)
+            snap = "/run/nouveau/vram"
+            if os.path.exists(snap) and (time.time() - os.path.getmtime(snap)) < 15:
+                vals = {}
+                with open(snap, "r") as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.strip().split("=", 1)
+                            vals[k.strip()] = v.strip()
+                if "used_mib" in vals:
+                    used_mib = float(vals["used_mib"])
+                    source = "daemon"
+                if "total_mib" in vals:
+                    try:
+                        total_mib = int(float(vals["total_mib"]))
+                    except ValueError:
+                        pass
+        except Exception:
+            pass
     if used_mib is None or total_mib is None:
         try:
             # Exact kernel accounting (patched pstate VRAM: line)
-            raw = pstate_raw if pstate_raw is not None else read_privileged_file(PSTATE_CANDIDATES)
+            raw = pstate_raw if pstate_raw is not None else read_privileged_file(get_pstate_candidates(c), bypass_snapshot=not snap_ok)
             if raw:
                 m = re.search(r"VRAM:\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB", raw)
                 if m:
@@ -603,8 +531,8 @@ def get_vram_data(pstate_raw=None):
             pass
     if used_mib is None:
         try:
-            for node in VRAM_DEBUGFS_CANDIDATES:
-                raw = read_privileged_file(node)
+            for node in get_vram_candidates(c):
+                raw = read_privileged_file(node, bypass_snapshot=not snap_ok)
                 if not raw:
                     continue
                 if "gpuva" in node:
@@ -660,73 +588,17 @@ def get_vram_data(pstate_raw=None):
     return {"total_mib": total_mib, "used_mib": used_mib, "pct": pct, "source": source}
 
 def parse_drm_size_mib(val_str):
-    """Parse DRM fdinfo size strings like '11932 KiB', '64 MiB', or '0' into MiB."""
-    if not val_str:
-        return None
-    parts = val_str.strip().split()
-    try:
-        num = float(parts[0])
-    except (ValueError, IndexError):
-        return None
-    unit = parts[1].lower() if len(parts) > 1 else "b"
-    if unit == "kib":
-        return num / 1024.0
-    if unit == "mib":
-        return num
-    if unit == "gib":
-        return num * 1024.0
-    return num / (1024.0 * 1024.0)
+    return nouveau_gpu.parse_drm_size_mib(val_str)
 
 
 def get_pid_drm_fdinfo(pid, proc_root="/proc"):
-    """Read per-PID nouveau VRAM/GTT usage from /proc/<pid>/fdinfo/*, deduplicated by drm-client-id."""
-    fdinfo_dir = os.path.join(proc_root, str(pid), "fdinfo")
-    if not os.path.isdir(fdinfo_dir):
-        return None
-    clients_by_id = {}
-    try:
-        entries = os.listdir(fdinfo_dir)
-    except OSError:
-        return None
-
-    for fd_name in entries:
-        fpath = os.path.join(fdinfo_dir, fd_name)
-        try:
-            with open(fpath, "r") as f:
-                content = f.read()
-        except OSError:
-            continue
-        if "drm-driver:" not in content:
-            continue
-        kv = {}
-        for line in content.splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                kv[k.strip()] = v.strip()
-        if kv.get("drm-driver") != "nouveau":
-            continue
-        if "drm-total-vram" not in kv and "drm-total-gtt" not in kv:
-            continue
-        cid = kv.get("drm-client-id") or f"fd:{fd_name}"
-        if cid in clients_by_id:
-            continue
-        clients_by_id[cid] = {
-            "vram_mib": parse_drm_size_mib(kv.get("drm-total-vram")) or 0.0,
-            "resident_vram_mib": parse_drm_size_mib(kv.get("drm-resident-vram")) or 0.0,
-            "gtt_mib": parse_drm_size_mib(kv.get("drm-total-gtt")) or 0.0,
-        }
-
-    if not clients_by_id:
-        return None
-    return {
-        "vram_mib": sum(c["vram_mib"] for c in clients_by_id.values()),
-        "resident_vram_mib": sum(c["resident_vram_mib"] for c in clients_by_id.values()),
-        "gtt_mib": sum(c["gtt_mib"] for c in clients_by_id.values()),
-    }
+    return nouveau_gpu.get_pid_drm_fdinfo(pid, proc_root=proc_root)
 
 
-def get_drm_clients():
-    raw = read_privileged_file(CLIENTS_CANDIDATES)
+def get_drm_clients(card=None):
+    c = card if card is not None else get_selected_card()
+    snap_ok = snapshot_matches_selected_card(c)
+    raw = read_privileged_file(get_clients_candidates(c), bypass_snapshot=not snap_ok)
     if not raw:
         return []
     clients = []
@@ -741,22 +613,56 @@ def get_drm_clients():
                 clients.append({"command": comm, "pid": tgid, "raw": l, "fdinfo": fdinfo})
     return clients
 
+
+def cmd_cards(args):
+    cards = get_detected_cards(refresh=True)
+    selected = get_selected_card(refresh=True)
+    snap = read_status_snapshot()
+    gov_bdf = snap.get("pci_bdf", "").lower()
+    gov_card = snap.get("card", "").lower()
+
+    print("================================================================================")
+    print(" 🎮 Detected Nouveau GPUs")
+    print("================================================================================")
+    if not cards:
+        print(" No Nouveau DRM cards detected under /sys/class/drm/card*.")
+        print("================================================================================")
+        return
+
+    for c in cards:
+        is_sel = selected is not None and c.card == selected.card
+        marker = "▶ [*]" if is_sel else "  [ ]"
+        pm_str = "Suspended (D3cold)" if c.runtime_suspended else "Active"
+        gov_tag = ""
+        if (gov_bdf and gov_bdf == c.bdf.lower()) or (gov_card and gov_card == c.card.lower()):
+            gov_tag = "  [governed by nouveau-dynclockd]"
+        print(f"  {marker} {c.card:<6}  {c.bdf:<13}  {c.label}")
+        print(f"          Runtime PM: {pm_str}{gov_tag}")
+    print("--------------------------------------------------------------------------------")
+    print(" Select a card via: nouveau-ctrl --card <cardN|index|PCI-BDF> <command>")
+    print(" Or persist default daemon target with CARD=<cardN|PCI-BDF> in /etc/nouveau-dynclockd.conf")
+    print("================================================================================")
+
+
 def cmd_status(args, watch_history=None):
-    bypass = getattr(args, "_bypass_snapshot", False)
+    card = get_selected_card()
+    all_cards = get_detected_cards()
+    snap_ok = snapshot_matches_selected_card(card)
+    bypass = getattr(args, "_bypass_snapshot", False) or (not snap_ok)
     include_smm = getattr(args, "smm_fan", False)
     with ThreadPoolExecutor(max_workers=6) as pool:
-        f_sysfs_clk = pool.submit(get_sysfs_clock_telemetry)
-        f_pstates = pool.submit(get_pstates_data, bypass_snapshot=bypass)
-        f_hw = pool.submit(get_hwmon_data, include_smm=include_smm)
+        f_sysfs_clk = pool.submit(get_sysfs_clock_telemetry, card=card)
+        f_pstates = pool.submit(get_pstates_data, bypass_snapshot=bypass, card=card)
+        f_hw = pool.submit(get_hwmon_data, include_smm=include_smm, card=card)
         f_daemon = pool.submit(get_daemon_status)
-        f_clients = pool.submit(get_drm_clients)
-        f_pcie = pool.submit(get_pcie_data)
+        f_clients = pool.submit(get_drm_clients, card=card)
+        f_pcie = pool.submit(get_pcie_data, card=card)
         f_recover = pool.submit(get_auto_recover_enabled)
         f_power = pool.submit(get_power_source)
-        f_vram = pool.submit(get_vram_data)
+        f_vram = pool.submit(get_vram_data, card=card)
         f_throttle = pool.submit(get_config_throttle_temp)
-        f_busy = pool.submit(get_snapshot_field, "gpu_busy_percent")
-        f_kgov = pool.submit(get_snapshot_field, "kernel_dynclk_gov")
+        f_busy = pool.submit(get_snapshot_field, "gpu_busy_percent") if snap_ok else None
+        f_kgov = pool.submit(get_snapshot_field, "kernel_dynclk_gov") if snap_ok else None
 
         sysfs_clk = f_sysfs_clk.result()
         states, active_id, live = f_pstates.result()
@@ -768,16 +674,22 @@ def cmd_status(args, watch_history=None):
         power = f_power.result()
         vram = f_vram.result()
         throttle_temp = f_throttle.result()
-        busy_raw = f_busy.result()
-        kgov_raw = f_kgov.result()
+        busy_raw = f_busy.result() if f_busy else None
+        kgov_raw = f_kgov.result() if f_kgov else None
 
     runtime_suspended = sysfs_clk.get("runtime_suspended") or hw.get("runtime_suspended")
     if not active_id and sysfs_clk.get("pstate"):
         active_id = sysfs_clk["pstate"]
 
+    card_hdr = f" — {card.card} [{card.bdf}]" if card else ""
     print("================================================================================")
-    print(" 🎮 Nouveau Fermi GPU Status & Reclocking Control")
+    print(f" 🎮 Nouveau GPU Status & Reclocking Control{card_hdr}")
     print("================================================================================")
+    if card:
+        print(f" • GPU Chipset:    {card.label}")
+        if len(all_cards) > 1:
+            others = ", ".join(c.card for c in all_cards)
+            print(f" • Detected GPUs:  {len(all_cards)} Nouveau cards ({others}) — use --card <id> or 'nouveau-ctrl cards'")
 
     # Active clock & hardware state (prefers debugfs live, falls back to unprivileged sysfs gpu_clock)
     if runtime_suspended:
@@ -934,13 +846,49 @@ def cmd_status(args, watch_history=None):
         print(" Active DRM / 3D Clients: None detected (Idle Desktop)")
     print("================================================================================")
 
+def _write_card_pstate_direct(card, target):
+    """Writes target pstate directly to a non-governed card's debugfs pstate node."""
+    candidates = get_pstate_candidates(card)
+    for p in candidates:
+        try:
+            with open(p, "w") as f:
+                f.write(f"{target}\n")
+            return p
+        except PermissionError:
+            res = subprocess.run(["sudo", "tee", p], input=f"{target}\n", text=True, capture_output=True)
+            if res.returncode == 0:
+                return p
+        except OSError:
+            continue
+    return None
+
+
 def cmd_set(args):
     target = args.state
     persist = getattr(args, "persist", False)
+    card = get_selected_card()
+    snap_matches = snapshot_matches_selected_card(card)
     mode_path = "/run/nouveau/mode"
     pstate_snap = "/run/nouveau/pstate"
     res = subprocess.run(["systemctl", "is-active", "nouveau-dynclockd.service"], capture_output=True, text=True)
     daemon_active = "active" in res.stdout
+
+    # If --card targets a secondary GPU not governed by nouveau-dynclockd, write directly to its debugfs node
+    if card is not None and not snap_matches:
+        if target == "auto":
+            print(f"[!] {card.card} ({card.bdf}) is not the card currently governed by nouveau-dynclockd.", file=sys.stderr)
+            print(f"    To switch the daemon to this card, set CARD={card.card} in {CONFIG_PATH} and reload.", file=sys.stderr)
+            sys.exit(1)
+        if target not in ("03", "07", "08", "0a", "0f", "10", "AC"):
+            print(f"[!] Invalid state '{target}'. Valid states: 03 (idle), 07 (2D desktop), 0f (3D performance), 10 (OC), auto", file=sys.stderr)
+            sys.exit(1)
+        written = _write_card_pstate_direct(card, target)
+        if not written:
+            print(f"[!] Failed to write P-State '{target}' to debugfs for {card.card} ({card.bdf}).", file=sys.stderr)
+            sys.exit(1)
+        print(f"[✓] Wrote P-State '{target}' directly to {written} ({card.card} / {card.bdf}).")
+        cmd_status(args)
+        return
 
     if target == "auto":
         print("[*] Setting dynamic governor mode to AUTO...")
@@ -950,6 +898,7 @@ def cmd_set(args):
         if not daemon_active:
             subprocess.run(["sudo", "systemctl", "restart", "nouveau-dynclockd.service"])
             daemon_active = True
+        nouveau_gpu.ensure_dir(os.path.dirname(mode_path))
         try:
             with open(mode_path, "w") as f:
                 f.write("auto\n")
@@ -984,6 +933,7 @@ def cmd_set(args):
                 break
             time.sleep(0.02)
 
+    nouveau_gpu.ensure_dir(os.path.dirname(mode_path))
     try:
         with open(mode_path, "w") as f:
             f.write(f"locked:{target}\n")
@@ -1166,7 +1116,7 @@ def cmd_help(args, parsers):
         if args.topic in parsers:
             parsers[args.topic].print_help()
             return
-        print(f"Unknown help topic '{args.topic}'. Available commands: status, set, set_throttle_temp, set_busy_threshold, set_load_2d_state, daemon, recover, watch, help", file=sys.stderr)
+        print(f"Unknown help topic '{args.topic}'. Available commands: status, cards, set, set_throttle_temp, set_busy_threshold, set_load_2d_state, daemon, recover, watch, help", file=sys.stderr)
         return
     parsers["_root"].print_help()
 
@@ -1174,10 +1124,11 @@ def main():
     p = argparse.ArgumentParser(
         prog="nouveau-ctrl",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="""🎮 Nouveau Fermi GPU Performance & Reclocking Management Utility
+        description="""🎮 Nouveau GPU Performance & Reclocking Management Utility
 
 Commands:
   status                         Show live GPU clocks, P-States, temperature, fan, and active 3D clients
+  cards (alias: list)            List all detected Nouveau DRM GPUs (card index, PCI BDF, chipset, PM state)
   set <03|07|0f|10|auto>         Lock performance state or return to dynamic governor
   set_throttle_temp <temp>       Configure dynamic governor thermal throttle threshold in °C (default: 80)
   set_busy_threshold <hi> [lo]   Configure hardware PPWR GPU busyness % thresholds (default: 75 / 5)
@@ -1198,13 +1149,27 @@ Examples:
   nouveau-ctrl watch -i 0.5             # Fast refresh live monitor
 """
     )
+    p.add_argument(
+        "-c", "--card",
+        default=None,
+        help="Target Nouveau GPU by DRM card name (card1), index (1), or PCI BDF (0000:01:00.0)",
+    )
+    card_sub_parent = argparse.ArgumentParser(add_help=False)
+    card_sub_parent.add_argument(
+        "-c", "--card",
+        default=argparse.SUPPRESS,
+        help="Target Nouveau GPU by DRM card name (card1), index (1), or PCI BDF (0000:01:00.0)",
+    )
     sub = p.add_subparsers(dest="cmd", help="Command to run")
 
-    s = sub.add_parser("status", help="Show current GPU clocks, P-States, temperature, fan speed, and 3D clients")
+    s = sub.add_parser("status", parents=[card_sub_parent], help="Show current GPU clocks, P-States, temperature, fan speed, and 3D clients")
     s.add_argument("--smm-fan", action="store_true", help="Poll BIOS/SMM platform fan sensors such as dell_smm (may cause ~500ms audio/desktop pause)")
     s.set_defaults(func=cmd_status)
 
-    s2 = sub.add_parser("set", help="Set GPU clock state (03, 07, 0f, 10, auto)")
+    s_cards = sub.add_parser("cards", aliases=["list"], parents=[card_sub_parent], help="List detected Nouveau DRM GPUs and show active selection")
+    s_cards.set_defaults(func=cmd_cards)
+
+    s2 = sub.add_parser("set", parents=[card_sub_parent], help="Set GPU clock state (03, 07, 0f, 10, auto)")
     s2.add_argument("state", help="Target state: 03 (idle), 07 (2D), 0f (3D), 10 (OC), or auto")
     s2.add_argument("--persist", action="store_true", help="Persist LOCKED_STATE in /etc/nouveau-dynclockd.conf across reboots (or clear it with 'auto --persist')")
     s2.add_argument("--smm-fan", action="store_true", help="Poll BIOS/SMM platform fan sensors when printing status")
@@ -1231,12 +1196,12 @@ Examples:
     s_rec.add_argument("action", nargs="?", default="status", help="status | enable | disable | on | off | now")
     s_rec.set_defaults(func=cmd_recover)
 
-    s4 = sub.add_parser("watch", help="Live top-like monitoring dashboard")
+    s4 = sub.add_parser("watch", parents=[card_sub_parent], help="Live top-like monitoring dashboard")
     s4.add_argument("-i", "--interval", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     s4.add_argument("--smm-fan", action="store_true", help="Poll BIOS/SMM platform fan sensors such as dell_smm")
     s4.set_defaults(func=cmd_watch)
 
-    parsers = {"_root": p, "status": s, "set": s2, "set_throttle_temp": s_temp, "set_busy_threshold": s_busy, "set_load_2d_state": s_2d, "daemon": s3, "recover": s_rec, "watch": s4}
+    parsers = {"_root": p, "status": s, "cards": s_cards, "set": s2, "set_throttle_temp": s_temp, "set_busy_threshold": s_busy, "set_load_2d_state": s_2d, "daemon": s3, "recover": s_rec, "watch": s4}
 
     s5 = sub.add_parser("help", help="Display help information")
     s5.add_argument("topic", nargs="?", help="Specific command to get help for")
@@ -1247,6 +1212,8 @@ Examples:
         sys.exit(0)
 
     args = p.parse_args()
+    if getattr(args, "card", None) is not None and args.cmd not in ("help", None):
+        configure_card(args.card)
     if hasattr(args, "func"):
         args.func(args)
     else:

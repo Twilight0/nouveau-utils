@@ -14,11 +14,12 @@ check test:
 	python3 -m unittest discover -s tests -v
 
 install:
-	# Binaries
+	# Binaries & shared library
 	install -Dm755 nouveau-ctrl $(DESTDIR)$(PREFIX)/bin/nouveau-ctrl
 	install -Dm755 nouveau-tui $(DESTDIR)$(PREFIX)/bin/nouveau-tui
 	install -Dm755 nouveau-dynclockd.py $(DESTDIR)$(PREFIX)/bin/nouveau-dynclockd.py
 	install -Dm755 nouveau-recover $(DESTDIR)$(PREFIX)/bin/nouveau-recover
+	install -Dm644 nouveau_gpu.py $(DESTDIR)$(PREFIX)/share/nouveau-utils/nouveau_gpu.py
 	ln -sf nouveau-dynclockd.py $(DESTDIR)$(PREFIX)/bin/nouveau-dynclockd
 	
 	# Configurations
