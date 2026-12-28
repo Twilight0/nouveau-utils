@@ -1,3 +1,12 @@
+nouveau-utils (2.8.0-1) unstable; urgency=medium
+
+  * Release v2.8.0: Shared nouveau_gpu.py muxless/multi-GPU card discovery and
+    selector (#4), opt-in --persist reboot pstate lock (#3), unprivileged sysfs
+    telemetry, D3cold safety, NvDynClkGov coexistence, cstep range parsing, MIT
+    license, and host-isolated unit tests (27/27 on real Nouveau hardware).
+
+ -- Twilight0 <twilight0@vivaldi.net>  Mon, 28 Dec 2026 03:20:00 +0200
+
 nouveau-utils (2.7.0-1) unstable; urgency=medium
 
   * Release v2.7.0: Event-driven netlink power_supply/drm uevents (eliminating

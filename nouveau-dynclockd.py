@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.7.0)
+nouveau-dynclockd — Dynamic GPU Frequency & P-State Governor for Nouveau Fermi (v2.8.0)
 Efficient, event-driven detection using kernel DRM client tracking, hardware interrupt rates,
 120 Hz display-aware idle floor clamping, per-application profiles, and PowerMizer hold-down hysteresis.
 

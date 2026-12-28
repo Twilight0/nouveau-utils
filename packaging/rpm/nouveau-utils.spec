@@ -1,5 +1,5 @@
 Name:           nouveau-utils
-Version:        2.7.0
+Version:        2.8.0
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
 License:        MIT
@@ -72,6 +72,9 @@ install -Dm644 %{SOURCE8} %{buildroot}%{_udevrulesdir}/99-nouveau-recover.rules
 %{_sysconfdir}/nouveau-dynclockd.d/apps.conf.sample
 
 %changelog
+* Mon Dec 28 2026 Twilight0 <twilight0@vivaldi.net> - 2.8.0-1
+- Release v2.8.0: Shared nouveau_gpu.py muxless/multi-GPU card discovery and selector (#4), opt-in --persist pstate lock (#3), unprivileged sysfs telemetry, D3cold safety, NvDynClkGov coexistence, cstep range parsing, MIT license, and host-isolated unit tests.
+
 * Sun Dec 13 2026 Twilight0 <twilight0@vivaldi.net> - 2.7.0-1
 - Release v2.7.0: Event-driven netlink power_supply/drm uevents, scoped /proc fallback, peripheral Device battery filtering, and mode_mtime_ns snapshot sync fixing stale first-pass nouveau-ctrl status.
 

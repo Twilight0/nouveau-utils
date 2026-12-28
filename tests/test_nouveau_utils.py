@@ -171,7 +171,10 @@ class TestGovernorLogic(unittest.TestCase):
                 return orig_open(state_file, *args, **kwargs)
             return orig_open(p, *args, **kwargs)
 
-        with mock.patch("glob.glob", return_value=[dpms_file]), \
+        with mock.patch.object(self.dyn.nouveau_gpu, "discover_nouveau_cards", return_value=[]), \
+             mock.patch.object(self.dyn, "active_card", None), \
+             mock.patch("os.listdir", return_value=[]), \
+             mock.patch("glob.glob", return_value=[dpms_file]), \
              mock.patch("os.path.exists", side_effect=fake_exists), \
              mock.patch("builtins.open", side_effect=fake_open):
             clk, ref, active = self.dyn.get_active_display_info()
@@ -183,7 +186,10 @@ class TestGovernorLogic(unittest.TestCase):
         # Now test 60 Hz low pixel clock -> drops to 03
         with open(state_file, "w") as f:
             f.write(SAMPLE_DRM_STATE_60HZ)
-        with mock.patch("glob.glob", return_value=[dpms_file]), \
+        with mock.patch.object(self.dyn.nouveau_gpu, "discover_nouveau_cards", return_value=[]), \
+             mock.patch.object(self.dyn, "active_card", None), \
+             mock.patch("os.listdir", return_value=[]), \
+             mock.patch("glob.glob", return_value=[dpms_file]), \
              mock.patch("os.path.exists", side_effect=fake_exists), \
              mock.patch("builtins.open", side_effect=fake_open):
             clk, ref, active = self.dyn.get_active_display_info()
@@ -543,7 +549,8 @@ class TestNouveauCtrlParser(unittest.TestCase):
                 read_paths.append(p)
                 return orig_read_sysfs(p)
 
-            with mock.patch("glob.glob", side_effect=fake_glob), \
+            with mock.patch.object(ctrl.nouveau_gpu, "discover_nouveau_cards", return_value=[]), \
+                 mock.patch("glob.glob", side_effect=fake_glob), \
                  mock.patch.object(ctrl, "read_sysfs", side_effect=spy_read_sysfs):
                 hw = ctrl.get_hwmon_data(include_smm=False)
                 self.assertEqual(hw["temp_c"], 49.0)
@@ -576,7 +583,9 @@ class TestNouveauCtrlParser(unittest.TestCase):
                     return os.path.join(tmp, "missing_pstate")
                 return p
 
-            with mock.patch("os.path.exists", side_effect=lambda p: orig_exists(redir_path(p))), \
+            with mock.patch.object(ctrl.nouveau_gpu, "discover_nouveau_cards", return_value=[]), \
+                 mock.patch.object(ctrl.nouveau_gpu, "card_debugfs_dirs", return_value=["/sys/kernel/debug/dri/0"]), \
+                 mock.patch("os.path.exists", side_effect=lambda p: orig_exists(redir_path(p))), \
                  mock.patch("os.path.getmtime", side_effect=lambda p: orig_getmtime(redir_path(p))), \
                  mock.patch("builtins.open", side_effect=lambda p, *a, **kw: orig_open(redir_path(p), *a, **kw)), \
                  mock.patch("subprocess.run", side_effect=AssertionError("must not spawn subprocess when snapshot exists")) as _, \
@@ -587,7 +596,9 @@ class TestNouveauCtrlParser(unittest.TestCase):
                 self.assertEqual(v_ctrl["source"], "daemon")
 
             # Same guarantee for nouveau-tui get_telemetry skipping dell_smm
-            with mock.patch("glob.glob", side_effect=fake_glob), \
+            with mock.patch.object(tui.nouveau_gpu, "discover_nouveau_cards", return_value=[]), \
+                 mock.patch.object(tui, "_ACTIVE_CARD", None), \
+                 mock.patch("glob.glob", side_effect=fake_glob), \
                  mock.patch.object(tui, "get_power_source", return_value="AC"), \
                  mock.patch.object(tui, "get_vram_data", return_value={"total_mib": 3072, "used_mib": 400.0, "source": "daemon"}), \
                  mock.patch.object(tui, "run_cmd", return_value="active"):

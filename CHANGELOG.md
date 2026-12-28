@@ -2,6 +2,25 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.8.0] - 2026-12-28
+
+### Added
+- **Shared `nouveau_gpu.py` Module & Muxless / Multi-GPU Card Selector (#4)**:
+  - Centralized lazy, `D3cold`-safe DRM/PCI card discovery, `name == "nouveau"` hwmon scoping (preventing Intel `i915` hwmon leaks on Optimus systems), dynamic GPU chipset naming (`lspci` when active, `/usr/share/hwdata/pci.ids` fallback when runtime-suspended), and per-card debugfs resolution (`dri/<bdf>`, `dri/<index>`, `dri/*/name`) across `nouveau-ctrl`, `nouveau-tui`, and `nouveau-dynclockd.py`.
+  - Added `nouveau-ctrl cards` (alias `list`), `-c`/`--card <cardN|index|PCI-BDF>`, `NOUVEAU_CARD` env var, `nouveau-tui --card` + `[g]` interactive GPU selector modal, and `CARD=auto` in `/etc/nouveau-dynclockd.conf`.
+  - Auto-creates `/run/nouveau` before writing `mode` in `nouveau-ctrl` and `nouveau-tui`.
+- **Opt-In Persistent P-State Lock Across Reboots (#3)**:
+  - Added `nouveau-ctrl set <state|auto> --persist` (`LOCKED_STATE=` in `/etc/nouveau-dynclockd.conf`), preserving thermal throttling and battery cap protection while locked.
+- **Unprivileged Sysfs Telemetry, `D3cold` Safety, `NvDynClkGov` Coexistence & `cstep` Range Parsing**:
+  - Reads unprivileged `gpu_clock`, `gpu_clock_measured`, `gpu_pstate`, `gpu_busy_percent`, and `gpu_busy_signals` sysfs nodes exposed by `nouveau-dkms`.
+  - Guards all telemetry/PCIe probes against waking runtime-suspended (`D3cold`) Optimus dGPUs.
+  - Detects in-kernel `NvDynClkGov` (module config param or Maxwell 1 default) and yields automatic P-state writes to run in telemetry-only mode unless manually locked.
+  - Parses `cstep` clock ranges (e.g. `core 162-712 MHz`) using the maximum frequency as primary.
+
+### Changed & Fixed
+- **License**: Relicensed userspace tools and packaging metadata under MIT (`LICENSE`).
+- **Tests**: Isolated legacy `test_120hz_display_floor_and_debugfs_state_parsing` and `test_v260_skip_smm_fan_and_fast_vram_power_snapshot` from real host `/sys/class/drm` and `/sys/kernel/debug/dri` so all `27/27` tests pass cleanly on real Nouveau/Optimus hardware as well as GPU-less CI.
+
 ## [2.7.0] - 2026-12-13
 
 ### Fixed
