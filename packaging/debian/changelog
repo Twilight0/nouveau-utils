@@ -1,3 +1,12 @@
+nouveau-utils (2.9.0-1) unstable; urgency=medium
+
+  * Release v2.9.0: Load-based C-State selection within active P-State
+    (CSTATE_AUTO, GR/FB load mapping, hysteresis, step-down delay, D3cold-safe
+    caching; based on patch by Youssef3mk), plus local nouveau_gpu.py sys.path
+    precedence fix and full unit tests (28/28).
+
+ -- Twilight0 <twilight0@vivaldi.net>  Mon, 28 Dec 2026 04:20:00 +0200
+
 nouveau-utils (2.8.0-1) unstable; urgency=medium
 
   * Release v2.8.0: Shared nouveau_gpu.py muxless/multi-GPU card discovery and

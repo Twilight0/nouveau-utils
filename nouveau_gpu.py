@@ -737,3 +737,81 @@ def parse_pstates_text(raw, labels=None):
                 break
 
     return states, active_state_id, live_clock
+
+
+def parse_cstates_text(raw):
+    """
+    Parses Nouveau debugfs cstate output for the current P-state.
+
+    Kernel format:
+        mode: auto
+        pstate: 0f
+        * cstate 2: core 590 MHz voltage 912.500 mV
+          cstate 1: core 550 MHz voltage 875.000 mV
+
+    Manual mode adds 'requested: <id>'; missing voltage tables print
+    'voltage unknown'. Returns a dict with mode, requested, pstate,
+    cstates (sorted ascending by core clock, voltage, id), and active_id.
+    """
+    result = {
+        "mode": None,
+        "requested": None,
+        "pstate": None,
+        "cstates": [],
+        "active_id": None,
+    }
+    if not raw:
+        return result
+
+    by_id = {}
+    active_id = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("mode:"):
+            mode = s.split(":", 1)[1].strip().lower()
+            if mode in ("auto", "manual"):
+                result["mode"] = mode
+            continue
+        if low.startswith("requested:"):
+            val = s.split(":", 1)[1].strip()
+            if val.isdigit():
+                result["requested"] = int(val)
+            continue
+        if low.startswith("pstate:"):
+            val = s.split(":", 1)[1].strip().lower()
+            result["pstate"] = None if val in ("", "none") else val
+            continue
+
+        m = re.match(
+            r"^(\*)?\s*cstate\s+(\d+):\s*core\s+(\d+)\s*MHz\s+voltage\s+"
+            r"(?:(\d+(?:\.\d+)?)\s*mV|(\w+))\s*$",
+            s,
+            re.IGNORECASE,
+        )
+        if m:
+            cid = int(m.group(2))
+            core = int(m.group(3))
+            voltage = float(m.group(4)) if m.group(4) is not None else None
+            active = bool(m.group(1))
+            by_id[cid] = {
+                "id": cid,
+                "core": core,
+                "voltage_mv": voltage,
+                "active": active,
+            }
+            if active:
+                active_id = cid
+
+    result["cstates"] = sorted(
+        by_id.values(),
+        key=lambda e: (
+            e["core"],
+            e["voltage_mv"] if e["voltage_mv"] is not None else -1.0,
+            e["id"],
+        ),
+    )
+    result["active_id"] = active_id
+    return result

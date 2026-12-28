@@ -19,6 +19,8 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
 SAMPLE_PSTATE = """03: core 50 MHz shader 101 MHz memory 324 MHz
 07: core 202 MHz shader 405 MHz memory 324 MHz AC DC *
@@ -358,6 +360,194 @@ class TestGovernorLogic(unittest.TestCase):
              mock.patch.object(self.dyn, "read_pid_ticks", side_effect=lambda pid: 100 if pid == "912" else 50), \
              mock.patch("glob.glob", side_effect=AssertionError("must not scan all /proc when clients node exists")):
             self.assertEqual(self.dyn.get_monitored_app_ticks(), 150)
+
+
+    def test_cstate_debugfs_parsing_load_selection_and_apply(self):
+        """Parses kernel cstate debugfs, maps load with hysteresis, and writes safe cstate values."""
+        dynclockd = self.dyn
+        ng = dynclockd.nouveau_gpu
+
+        # 1. Parse kernel cstate debugfs output (auto mode, active marked with '*')
+        raw_auto = (
+            "mode: auto\n"
+            "pstate: 0f\n"
+            "* cstate 2: core 590 MHz voltage 912.500 mV\n"
+            "  cstate 1: core 550 MHz voltage 875.000 mV\n"
+            "  cstate 0: core 500 MHz voltage 850.000 mV\n"
+        )
+        parsed = ng.parse_cstates_text(raw_auto)
+        self.assertEqual(parsed["mode"], "auto")
+        self.assertIsNone(parsed["requested"])
+        self.assertEqual(parsed["pstate"], "0f")
+        self.assertEqual(parsed["active_id"], 2)
+        self.assertEqual([c["id"] for c in parsed["cstates"]], [0, 1, 2])
+        self.assertEqual(parsed["cstates"][0]["core"], 500)
+        self.assertAlmostEqual(parsed["cstates"][2]["voltage_mv"], 912.5)
+
+        # Manual mode with requested id and unknown voltage
+        raw_manual = (
+            "mode: manual\n"
+            "requested: 1\n"
+            "pstate: 07\n"
+            "* cstate 1: core 250 MHz voltage 875.000 mV\n"
+            "  cstate 0: core 200 MHz voltage unknown\n"
+        )
+        parsed_manual = ng.parse_cstates_text(raw_manual)
+        self.assertEqual(parsed_manual["mode"], "manual")
+        self.assertEqual(parsed_manual["requested"], 1)
+        self.assertEqual(parsed_manual["pstate"], "07")
+        self.assertEqual(parsed_manual["active_id"], 1)
+        self.assertEqual(parsed_manual["cstates"][0]["voltage_mv"], None)
+        self.assertEqual(parsed_manual["cstates"][1]["core"], 250)
+
+        # Empty / pstate none handling
+        parsed_none = ng.parse_cstates_text("mode: auto\npstate: none\n")
+        self.assertIsNone(parsed_none["pstate"])
+        self.assertEqual(parsed_none["cstates"], [])
+
+        # 2. Load mapping: low -> lowest id, mid -> intermediate, high -> auto
+        dynclockd.config = dict(dynclockd.DEFAULT_CONFIG)
+        # Real PPWR load must win over dedicated_3d estimate so intermediate
+        # cstates are reachable and IRQ-detection flicker cannot toggle 0 <-> auto.
+        self.assertEqual(dynclockd.cstate_load_percent(True, 12, True), 12.0)
+        self.assertEqual(dynclockd.cstate_load_percent(True, None, False), 100.0)
+        self.assertEqual(dynclockd.cstate_load_percent(False, None, True), 50.0)
+        self.assertEqual(dynclockd.cstate_load_percent(False, None, False), 0.0)
+        # Only GR and FB engines contribute when gpu_busy_detail is present; VDEC/CE/VENC are ignored
+        self.assertEqual(
+            dynclockd.hw_gr_fb_load(95, {"gr": 3, "fb": 2, "vdec": 95, "ce": 40, "venc": 80}),
+            3.0,
+        )
+        self.assertEqual(
+            dynclockd.hw_gr_fb_load(60, {"gr": 10, "fb": 60, "vdec": 0}),
+            60.0,
+        )
+        self.assertEqual(
+            dynclockd.cstate_load_percent(
+                False, 90, True, {"gr": 2, "fb": 4, "vdec": 90, "venc": 50}
+            ),
+            4.0,
+        )
+        # 2b. Step-down delay holds low-load step-down for CSTATE_STEP_DOWN_DELAY seconds
+        dynclockd._invalidate_cstate_cache()
+        self.assertIsNone(dynclockd.choose_cstate_target(parsed, 0.0, now=100.0)[0])
+        self.assertIsNone(dynclockd.choose_cstate_target(parsed, 0.0, now=101.5)[0])
+        self.assertEqual(dynclockd.choose_cstate_target(parsed, 0.0, now=102.6)[0], "0")
+
+        # Disable step-down delay for immediate threshold/hysteresis checks below
+        dynclockd.config["CSTATE_STEP_DOWN_DELAY"] = 0.0
+        self.assertEqual(dynclockd.choose_cstate_target(parsed, 0.0)[0], "0")
+        self.assertEqual(dynclockd.choose_cstate_target(parsed, 40.0)[0], "1")
+        write_high, meta_high = dynclockd.choose_cstate_target(parsed, 80.0)
+        self.assertIsNone(write_high)  # already mode=auto, highest allowed selected by kernel
+        self.assertEqual(meta_high["target"], "auto")
+
+        # Manual mode above high threshold must restore kernel auto; matching manual id needs no write
+        parsed_manual_0 = dict(parsed_manual)
+        parsed_manual_0["requested"] = 0
+        parsed_manual_0["active_id"] = 0
+        self.assertEqual(dynclockd.choose_cstate_target(parsed_manual_0, 80.0)[0], "auto")
+        self.assertIsNone(dynclockd.choose_cstate_target(parsed_manual_0, 0.0)[0])
+
+        # 3. Hysteresis deadband prevents oscillation around boundaries
+        dynclockd.config["CSTATE_HYSTERESIS"] = 5
+        # Active index 1 at load 22: raw maps to 0, but deadband keeps 1 (manual requested=1 -> no write)
+        parsed_idx1 = {
+            "mode": "manual",
+            "requested": 1,
+            "pstate": "0f",
+            "active_id": 1,
+            "cstates": parsed["cstates"],
+        }
+        self.assertIsNone(dynclockd.choose_cstate_target(parsed_idx1, 22.0)[0])
+        # Once load drops to 15, adjusted load crosses boundary and steps down to 0
+        self.assertEqual(dynclockd.choose_cstate_target(parsed_idx1, 15.0)[0], "0")
+        # Active index 0 at load 26 stays 0; at load 32 steps up to 1
+        parsed_idx0 = {
+            "mode": "manual",
+            "requested": 0,
+            "pstate": "0f",
+            "active_id": 0,
+            "cstates": parsed["cstates"],
+        }
+        self.assertIsNone(dynclockd.choose_cstate_target(parsed_idx0, 26.0)[0])
+        self.assertEqual(dynclockd.choose_cstate_target(parsed_idx0, 32.0)[0], "1")
+
+        # 4. apply_auto_cstate writes decimal id with newline to cstate debugfs
+        cstate_node = os.path.join(self.tmpdir, "cstate")
+        with open(cstate_node, "w") as f:
+            f.write(raw_auto)
+        orig_cstate_path = dynclockd.active_cstate_path
+        orig_fail_cache = dynclockd._cstate_fail_cache
+        try:
+            dynclockd.active_cstate_path = cstate_node
+            dynclockd._cstate_fail_cache = (None, 0.0)
+            dynclockd._invalidate_cstate_cache()
+            with mock.patch.object(dynclockd, "is_gpu_runtime_suspended", return_value=False):
+                info = dynclockd.apply_auto_cstate(0.0, "0f", "test low load")
+                self.assertIsNotNone(info)
+                self.assertTrue(info["written"])
+                with open(cstate_node, "r") as f:
+                    self.assertEqual(f.read(), "0\n")
+
+                # Manual-lock / mid-load case must select an intermediate cstate id
+                raw_manual_mid = (
+                    "mode: manual\n"
+                    "requested: 0\n"
+                    "pstate: 0f\n"
+                    "* cstate 0: core 500 MHz voltage 850.000 mV\n"
+                    "  cstate 1: core 550 MHz voltage 875.000 mV\n"
+                    "  cstate 2: core 590 MHz voltage 912.500 mV\n"
+                )
+                with open(cstate_node, "w") as f:
+                    f.write(raw_manual_mid)
+                dynclockd._invalidate_cstate_cache()
+                info_mid = dynclockd.apply_auto_cstate(40.0, "0f", "manual lock 0f")
+                self.assertIsNotNone(info_mid)
+                self.assertTrue(info_mid["written"])
+                self.assertEqual(info_mid["target"], "1")
+                with open(cstate_node, "r") as f:
+                    self.assertEqual(f.read(), "1\n")
+                status = dynclockd.build_cstate_status(info_mid)
+                self.assertEqual(status["cstate_target"], "1")
+                self.assertEqual(status["cstate_load_pct"], "40")
+
+                # Disabled config must not touch debugfs
+                with open(cstate_node, "w") as f:
+                    f.write(raw_auto)
+                dynclockd._invalidate_cstate_cache()
+                dynclockd.config["CSTATE_AUTO"] = False
+                self.assertIsNone(dynclockd.apply_auto_cstate(0.0, "0f"))
+                with open(cstate_node, "r") as f:
+                    self.assertEqual(f.read(), raw_auto)
+                dynclockd.config["CSTATE_AUTO"] = True
+        finally:
+            dynclockd.active_cstate_path = orig_cstate_path
+            dynclockd._cstate_fail_cache = orig_fail_cache
+            dynclockd._invalidate_cstate_cache()
+
+        # 5. Config parsing accepts new CSTATE_* keys
+        cfg_file = os.path.join(self.tmpdir, "nouveau-dynclockd.conf")
+        with open(cfg_file, "w") as f:
+            f.write(
+                "CSTATE_AUTO=false\n"
+                "CSTATE_LOW_THRESHOLD=5\n"
+                "CSTATE_HIGH_THRESHOLD=55\n"
+                "CSTATE_HYSTERESIS=8\n"
+                "CSTATE_STEP_DOWN_DELAY=4.0\n"
+            )
+        old_cfg_path = dynclockd.CONFIG_PATH
+        try:
+            dynclockd.CONFIG_PATH = cfg_file
+            cfg = dynclockd.load_config()
+            self.assertFalse(cfg["CSTATE_AUTO"])
+            self.assertEqual(cfg["CSTATE_LOW_THRESHOLD"], 5)
+            self.assertEqual(cfg["CSTATE_HIGH_THRESHOLD"], 55)
+            self.assertEqual(cfg["CSTATE_HYSTERESIS"], 8)
+            self.assertAlmostEqual(cfg["CSTATE_STEP_DOWN_DELAY"], 4.0)
+        finally:
+            dynclockd.CONFIG_PATH = old_cfg_path
+            dynclockd.config = dict(dynclockd.DEFAULT_CONFIG)
 
 
 class TestNouveauCtrlParser(unittest.TestCase):
@@ -834,7 +1024,6 @@ class TestNouveauCtrlParser(unittest.TestCase):
             with open(param_file, "w") as f:
                 f.write("NvDynClkGov=false\n")
             self.assertFalse(dynclockd.is_kernel_dynclk_gov_active(param_file, pci_dir))
-
 
 class TestCardDiscoveryAndSelector(unittest.TestCase):
     """Tests muxless card1 autodetection, multi-GPU selector, i915 hwmon isolation, and dynamic GPU naming."""

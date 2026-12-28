@@ -20,6 +20,7 @@ Features:
 - Runtime configurable via /etc/nouveau-dynclockd.conf and SIGHUP.
 """
 import ctypes
+import errno
 import glob
 import os
 import signal
@@ -27,13 +28,12 @@ import socket
 import sys
 import time
 
-for _lib_dir in (
-    os.path.dirname(os.path.realpath(__file__)),
-    "/usr/share/nouveau-utils",
-    "/usr/local/share/nouveau-utils",
-):
-    if _lib_dir and os.path.isdir(_lib_dir) and _lib_dir not in sys.path:
-        sys.path.insert(0, _lib_dir)
+_script_dir = os.path.dirname(os.path.realpath(__file__))
+if _script_dir and os.path.isdir(_script_dir) and _script_dir not in sys.path:
+    sys.path.insert(0, _script_dir)
+for _lib_dir in ("/usr/share/nouveau-utils", "/usr/local/share/nouveau-utils"):
+    if os.path.isdir(_lib_dir) and _lib_dir not in sys.path:
+        sys.path.append(_lib_dir)
 
 import nouveau_gpu
 
@@ -141,6 +141,11 @@ DEFAULT_CONFIG = {
     "BUSY_LOW_THRESHOLD": 5,
     "BUSY_HIGH_THRESHOLD": 75,
     "LOAD_2D_STATE": "07",
+    "CSTATE_AUTO": True,
+    "CSTATE_LOW_THRESHOLD": 10,
+    "CSTATE_HIGH_THRESHOLD": 70,
+    "CSTATE_HYSTERESIS": 5,
+    "CSTATE_STEP_DOWN_DELAY": 2.5,
     "HOLD_0F_SECONDS": 8,
     "HOLD_07_SECONDS": 5,
     "IDLE_STATE": "03",
@@ -161,7 +166,12 @@ prev_irq_count = 0
 prev_irq_time = 0.0
 active_card = None
 active_pstate_path = None
+active_cstate_path = None
 active_clients_path = None
+_cstate_fail_cache = (None, 0.0)
+_cstate_step_down_cache = (None, 0.0)
+_cstate_state_cache = None
+CSTATE_FAIL_COOLDOWN = 15.0
 thermal_throttled = False
 
 
@@ -184,6 +194,11 @@ def get_active_card(refresh=False):
 def get_pstate_candidates(card=None):
     c = card if card is not None else get_active_card()
     return nouveau_gpu.card_debugfs_candidates(c, "pstate")
+
+
+def get_cstate_candidates(card=None):
+    c = card if card is not None else get_active_card()
+    return nouveau_gpu.card_debugfs_candidates(c, "cstate")
 
 
 def get_clients_candidates(card=None):
@@ -283,6 +298,9 @@ def load_config():
                             "INTERRUPT_THRESHOLD",
                             "BUSY_LOW_THRESHOLD",
                             "BUSY_HIGH_THRESHOLD",
+                            "CSTATE_LOW_THRESHOLD",
+                            "CSTATE_HIGH_THRESHOLD",
+                            "CSTATE_HYSTERESIS",
                         ):
                             try:
                                 new_cfg[k] = int(v)
@@ -293,13 +311,23 @@ def load_config():
                                 new_cfg[k] = max(0.2, float(v))
                             except ValueError:
                                 pass
+                        elif k == "CSTATE_STEP_DOWN_DELAY":
+                            try:
+                                new_cfg[k] = max(0.0, float(v))
+                            except ValueError:
+                                pass
                         elif k == "IDLE_STATE":
                             if v in ("03", "07", "08"):
                                 new_cfg[k] = v
                         elif k == "LOAD_2D_STATE":
                             if v in ("07", "0a", "0f"):
                                 new_cfg[k] = v
-                        elif k in ("BATTERY_CAP", "DISPLAY_120HZ_FLOOR", "ALLOW_OC_10"):
+                        elif k in (
+                            "BATTERY_CAP",
+                            "DISPLAY_120HZ_FLOOR",
+                            "ALLOW_OC_10",
+                            "CSTATE_AUTO",
+                        ):
                             new_cfg[k] = v.lower() not in ("0", "false", "no", "off")
                         elif k == "CARD":
                             cv = v.strip().strip("\"'")
@@ -358,7 +386,7 @@ def find_active_node(candidates):
 
 def wait_for_pstate_node(timeout=15):
     """Wait for the debugfs pstate file to become available during early boot."""
-    global active_pstate_path, active_clients_path
+    global active_pstate_path, active_cstate_path, active_clients_path
     start_time = time.time()
     while time.time() - start_time < timeout:
         card = get_active_card(refresh=True)
@@ -366,6 +394,11 @@ def wait_for_pstate_node(timeout=15):
             if os.path.exists(p):
                 active_pstate_path = p
                 active_clients_path = find_active_node(get_clients_candidates(card))
+                active_cstate_path = None
+                for cp in get_cstate_candidates(card):
+                    if os.path.exists(cp):
+                        active_cstate_path = cp
+                        break
                 return True
         time.sleep(0.5)
     return False
@@ -383,6 +416,348 @@ def get_current_pstate():
     except Exception:
         pass
     return None
+
+
+def _invalidate_cstate_cache():
+    """Drops cached cstate state and pending step-down tracking (suspend/resume, pstate change)."""
+    global _cstate_state_cache, _cstate_step_down_cache
+    _cstate_state_cache = None
+    _cstate_step_down_cache = (None, 0.0)
+
+
+def get_active_cstate_path():
+    """Returns the existing debugfs cstate node for the active GPU, or None if unsupported."""
+    global active_cstate_path
+    if is_gpu_runtime_suspended():
+        return None
+    if active_cstate_path and os.path.exists(active_cstate_path):
+        return active_cstate_path
+    card = get_active_card()
+    for p in get_cstate_candidates(card):
+        if os.path.exists(p):
+            active_cstate_path = p
+            return p
+    active_cstate_path = None
+    return None
+
+
+def read_cstate_state(path=None):
+    """Reads and parses the current pstate's debugfs cstate table."""
+    if is_gpu_runtime_suspended():
+        _invalidate_cstate_cache()
+        return None
+    node = path if path is not None else get_active_cstate_path()
+    if not node:
+        return None
+    try:
+        with open(node, "r") as f:
+            return nouveau_gpu.parse_cstates_text(f.read())
+    except Exception:
+        return None
+
+
+def _cstate_bands():
+    """Returns sanitized (low_threshold, high_threshold, hysteresis) load percentages."""
+    try:
+        low = float(config.get("CSTATE_LOW_THRESHOLD", 10))
+    except (TypeError, ValueError):
+        low = 10.0
+    try:
+        high = float(config.get("CSTATE_HIGH_THRESHOLD", 70))
+    except (TypeError, ValueError):
+        high = 70.0
+    try:
+        hyst = float(config.get("CSTATE_HYSTERESIS", 5))
+    except (TypeError, ValueError):
+        hyst = 5.0
+    low = max(0.0, min(100.0, low))
+    high = max(0.0, min(100.0, high))
+    if high <= low:
+        high = min(100.0, low + 1.0)
+        if high <= low:
+            low = max(0.0, high - 1.0)
+    hyst = max(0.0, min(100.0, hyst))
+    return low, high, hyst
+
+
+def _cstate_index_for_load(load_pct, low, high, count):
+    if count <= 1:
+        return 0
+    load = max(0.0, min(100.0, float(load_pct)))
+    if load <= low:
+        return 0
+    if load >= high:
+        return count - 1
+    frac = (load - low) / (high - low)
+    return min(count - 1, max(0, int(frac * (count - 1) + 0.5)))
+
+
+def hw_gr_fb_load(hw_peak, hw_detail=None):
+    """Returns max busyness (%) across GR and FB engines, ignoring video/copy engines.
+
+    Falls back to hw_peak only when gpu_busy_detail exposes neither gr nor fb.
+    """
+    if isinstance(hw_detail, dict):
+        vals = []
+        for key in ("gr", "fb"):
+            val = hw_detail.get(key)
+            if val is not None:
+                try:
+                    vals.append(max(0.0, min(100.0, float(val))))
+                except (TypeError, ValueError):
+                    pass
+        if vals:
+            return max(vals)
+    if hw_peak is not None:
+        try:
+            return max(0.0, min(100.0, float(hw_peak)))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def cstate_load_percent(dedicated_3d, hw_peak, browser_active, hw_detail=None):
+    """Returns the load percentage used for cstate selection.
+
+    Uses only the hardware GR (3D/graphics) and FB (framebuffer/memory) engine
+    busyness from gpu_busy_detail, so video encode/decode or copy activity
+    does not force the graphics cstate up unnecessarily. Falls back to hw_peak
+    when GR/FB detail is unavailable, then to the coarse 3D/browser estimate
+    only when the kernel exposes no PPWR busyness at all.
+    """
+    gr_fb = hw_gr_fb_load(hw_peak, hw_detail)
+    if gr_fb is not None:
+        return gr_fb
+    if dedicated_3d:
+        return 100.0
+    if browser_active:
+        return 50.0
+    return 0.0
+
+
+def choose_cstate_target(parsed, load_pct, now=None):
+    """
+    Chooses the load-dependent cstate action for the current pstate.
+
+    At/below CSTATE_LOW_THRESHOLD selects the lowest cstate; at/above
+    CSTATE_HIGH_THRESHOLD selects "auto" (kernel's highest allowed cstate);
+    between them linearly maps load across the available cstates.
+    CSTATE_HYSTERESIS forms a deadband around the current active cstate.
+    Step-ups apply immediately; step-downs wait until low load has persisted
+    for CSTATE_STEP_DOWN_DELAY seconds (default 2.5 s).
+
+    Returns (write_value_or_None, info_dict). write_value is None when the
+    kernel state already matches the desired cstate.
+    """
+    global _cstate_step_down_cache
+    if not parsed:
+        return None, None
+    cstates = parsed.get("cstates") or []
+    mode = parsed.get("mode")
+    active_id = parsed.get("active_id")
+    requested = parsed.get("requested")
+    load = max(0.0, min(100.0, float(load_pct)))
+    if not cstates:
+        return None, {
+            "mode": mode,
+            "requested": requested,
+            "active": active_id,
+            "target": None,
+            "load": load,
+        }
+
+    low, high, hyst = _cstate_bands()
+    count = len(cstates)
+    id_to_idx = {c["id"]: i for i, c in enumerate(cstates)}
+    current_idx = id_to_idx.get(active_id)
+    if current_idx is None and mode == "manual":
+        current_idx = id_to_idx.get(requested)
+
+    desired_idx = _cstate_index_for_load(load, low, high, count)
+    if current_idx is not None and hyst > 0 and desired_idx != current_idx:
+        if desired_idx > current_idx:
+            adjusted = _cstate_index_for_load(max(0.0, load - hyst), low, high, count)
+            desired_idx = max(current_idx, adjusted)
+        else:
+            adjusted = _cstate_index_for_load(min(100.0, load + hyst), low, high, count)
+            desired_idx = min(current_idx, adjusted)
+
+    # Step-ups are immediate; step-downs require sustained low load.
+    now_ts = time.monotonic() if now is None else float(now)
+    try:
+        delay = max(0.0, float(config.get("CSTATE_STEP_DOWN_DELAY", 2.5)))
+    except (TypeError, ValueError):
+        delay = 2.5
+    if current_idx is not None and desired_idx < current_idx:
+        step_key = (
+            parsed.get("pstate"),
+            active_id,
+            requested,
+            current_idx,
+            desired_idx,
+        )
+        if delay > 0.0:
+            prev_key, since = _cstate_step_down_cache
+            if prev_key != step_key:
+                _cstate_step_down_cache = (step_key, now_ts)
+                desired_idx = current_idx
+            elif (now_ts - since) < delay:
+                desired_idx = current_idx
+            else:
+                _cstate_step_down_cache = (None, 0.0)
+        else:
+            _cstate_step_down_cache = (None, 0.0)
+    else:
+        _cstate_step_down_cache = (None, 0.0)
+
+    target_id = cstates[desired_idx]["id"]
+    target = "auto" if desired_idx == count - 1 else str(target_id)
+    meta = {
+        "mode": mode,
+        "requested": requested,
+        "active": active_id,
+        "target": target,
+        "target_id": target_id,
+        "target_index": desired_idx,
+        "load": load,
+    }
+
+    if mode is None:
+        return None, meta
+    if target == "auto":
+        return ("auto" if mode == "manual" else None), meta
+
+    target_int = int(target)
+    if mode == "manual" and requested == target_int:
+        return None, meta
+    if mode == "auto" and current_idx is not None and desired_idx == current_idx:
+        return None, meta
+    return target, meta
+
+
+def _update_cached_cstate_after_write(parsed, write_val):
+    """Updates the cached cstate table for a successful debugfs write without re-reading it."""
+    cstates = parsed.get("cstates") or []
+    if not cstates:
+        return
+    if write_val == "auto":
+        target_id = cstates[-1]["id"]
+        parsed["mode"] = "auto"
+        parsed["requested"] = None
+        parsed["active_id"] = target_id
+    else:
+        target_id = int(write_val)
+        parsed["mode"] = "manual"
+        parsed["requested"] = target_id
+        parsed["active_id"] = target_id
+    for entry in cstates:
+        entry["active"] = entry.get("id") == target_id
+
+
+def apply_auto_cstate(load_pct, pstate=None, reason=None):
+    """
+    Applies load-based cstate selection via debugfs for the active pstate.
+    Never touches the cstate debugfs node while the GPU is runtime-suspended.
+    The cstate table is cached so steady-state polling does not keep opening
+    the node (which would refresh the driver's 5 s runtime-PM autosuspend timer).
+    Returns metadata dict when cstate debugfs is available, else None.
+    """
+    global _cstate_fail_cache, _cstate_state_cache
+    if not config.get("CSTATE_AUTO", True):
+        return None
+    if is_gpu_runtime_suspended():
+        _invalidate_cstate_cache()
+        return None
+    path = get_active_cstate_path()
+    if not path:
+        return None
+    parsed = None
+    cached = _cstate_state_cache
+    if cached is not None and cached[0] == path:
+        cached_parsed = cached[1]
+        cached_pstate = cached_parsed.get("pstate")
+        if pstate is None or cached_pstate is None or str(pstate).lower() == str(cached_pstate).lower():
+            parsed = cached_parsed
+        else:
+            _invalidate_cstate_cache()
+    if parsed is None:
+        parsed = read_cstate_state(path)
+        if not parsed or parsed.get("pstate") is None:
+            return None
+        _cstate_state_cache = (path, parsed)
+    pstate_label = pstate if pstate is not None else parsed.get("pstate")
+    now = time.monotonic()
+    write_val, meta = choose_cstate_target(parsed, load_pct, now=now)
+    if meta is None:
+        return None
+    meta["pstate"] = pstate_label
+    meta["written"] = False
+    if write_val is not None:
+        fail_key = (pstate_label, write_val)
+        if _cstate_fail_cache[0] == fail_key and (now - _cstate_fail_cache[1]) < CSTATE_FAIL_COOLDOWN:
+            meta["target"] = "auto"
+            meta["cooldown"] = True
+            return meta
+        try:
+            with open(path, "w") as f:
+                f.write(f"{write_val}\n")
+            _cstate_fail_cache = (None, 0.0)
+            meta["written"] = True
+            _update_cached_cstate_after_write(parsed, write_val)
+            meta["mode"] = parsed.get("mode")
+            meta["requested"] = parsed.get("requested")
+            meta["active"] = parsed.get("active_id")
+            detail = f": {reason}" if reason else ""
+            print(
+                f"Changed GPU cstate to: {write_val} "
+                f"(load {meta['load']:.0f}%, pstate {pstate_label}{detail})"
+            )
+            sys.stdout.flush()
+        except Exception as e:
+            _cstate_fail_cache = (fail_key, now)
+            meta["error"] = str(e)
+            print(f"Failed to set cstate to {write_val} in pstate {pstate_label}: {e}", file=sys.stderr)
+            sys.stderr.flush()
+            if getattr(e, "errno", None) == errno.EINVAL:
+                meta["einval"] = True
+                try:
+                    with open(path, "w") as f:
+                        f.write("auto\n")
+                    _update_cached_cstate_after_write(parsed, "auto")
+                    meta["mode"] = parsed.get("mode")
+                    meta["requested"] = parsed.get("requested")
+                    meta["active"] = parsed.get("active_id")
+                    meta["target"] = "auto"
+                    meta["written"] = True
+                    meta["fallback"] = "auto"
+                    print(
+                        f"Fallback GPU cstate to: auto (invalid cstate {write_val} "
+                        f"in pstate {pstate_label})"
+                    )
+                    sys.stdout.flush()
+                except Exception as fe:
+                    meta["fallback_error"] = str(fe)
+                    print(
+                        f"Failed to fallback cstate to auto in pstate {pstate_label}: {fe}",
+                        file=sys.stderr,
+                    )
+                    sys.stderr.flush()
+    return meta
+
+
+def build_cstate_status(cstate_info):
+    """Builds /run/nouveau/status telemetry fields from apply_auto_cstate() metadata."""
+    if not cstate_info:
+        return {}
+    requested = cstate_info.get("requested")
+    active = cstate_info.get("active")
+    return {
+        "cstate_mode": cstate_info.get("mode") or "N/A",
+        "cstate_requested": requested if requested is not None else "auto",
+        "cstate_active": active if active is not None else "N/A",
+        "cstate_target": cstate_info.get("target") or "N/A",
+        "cstate_load_pct": f"{cstate_info.get('load', 0.0):.0f}",
+    }
 
 
 def get_gpu_temp(card=None):
@@ -1273,6 +1648,7 @@ def main():
         print(f"[*] Initializing GPU to low-power state: {init_idle}...")
         sys.stdout.flush()
         set_pstate(init_idle, "initial boot idle")
+        apply_auto_cstate(0.0, init_idle, "initial boot idle")
 
     prev_app_ticks = get_monitored_app_ticks()
     confirm_3d_polls = 0
@@ -1293,6 +1669,7 @@ def main():
         # Optimus Runtime-PM (D3cold) safety: never poll debugfs/hwmon/PCIe while dGPU is suspended
         mode_mtime_ns = get_mode_mtime_ns()
         if is_gpu_runtime_suspended():
+            _invalidate_cstate_cache()
             status_dict = {
                 "mode": "suspended",
                 "mode_mtime_ns": mode_mtime_ns,
@@ -1354,6 +1731,16 @@ def main():
                 set_pstate(target_state, f"manual lock {manual_state}")
                 current_hardware_state = get_current_pstate()
 
+            # Manual lock fixes the P-State only; still scale C-State by load within it
+            cstate_load_pct = cstate_load_percent(
+                irq_rate >= config.get("INTERRUPT_THRESHOLD", 1000), hw_peak, False, hw_detail
+            )
+            cstate_info = apply_auto_cstate(
+                cstate_load_pct,
+                current_hardware_state or target_state,
+                f"manual lock {manual_state}",
+            )
+
             status_dict = {
                 "mode": f"locked:{manual_state}",
                 "mode_mtime_ns": mode_mtime_ns,
@@ -1372,6 +1759,7 @@ def main():
                 "gpu_busy_percent": hw_peak if hw_peak is not None else "N/A",
                 "gpu_busy_detail": hw_detail if hw_detail else {},
             }
+            status_dict.update(build_cstate_status(cstate_info))
             publish_runtime_telemetry(status_dict)
             sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)
             continue
@@ -1479,6 +1867,12 @@ def main():
                 set_pstate(target_state, reason)
                 current_hardware_state = get_current_pstate()
 
+        # Select cstate within the current pstate based on load (kernel resets cstate to auto on pstate change)
+        cstate_load_pct = cstate_load_percent(dedicated_3d, hw_peak, browser_active, hw_detail)
+        cstate_info = apply_auto_cstate(
+            cstate_load_pct, current_hardware_state or target_state, reason
+        )
+
         # Publish world-readable snapshots
         status_dict = {
             "mode": "auto",
@@ -1496,6 +1890,7 @@ def main():
             "gpu_busy_percent": hw_peak if hw_peak is not None else "N/A",
             "gpu_busy_detail": hw_detail if hw_detail else {},
         }
+        status_dict.update(build_cstate_status(cstate_info))
         publish_runtime_telemetry(status_dict)
 
         sleep_interruptible(config["POLL_INTERVAL"], mode_mtime_ns)

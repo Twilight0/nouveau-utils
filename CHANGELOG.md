@@ -2,6 +2,18 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.9.0] - 2026-12-28
+
+### Added
+- **Load-Based C-State Selection Within Active P-State (`nouveau-dynclockd`, `nouveau_gpu.py`)**:
+  - Based on `0001_cstate_load_selection.patch` by `@Youssef3mk` (paired with `nouveau-dkms` `v3.2.0-rc2` `/sys/kernel/debug/dri/*/cstate`).
+  - Parses kernel `cstate` debugfs tables (`parse_cstates_text()`), maps `GR`/`FB` engine load from `gpu_busy_detail` (ignoring video decode/encode and copy engines) across available cstates with configurable thresholds (`CSTATE_AUTO`, `CSTATE_LOW_THRESHOLD`, `CSTATE_HIGH_THRESHOLD`, `CSTATE_HYSTERESIS`, `CSTATE_STEP_DOWN_DELAY` — immediate step-up, 2.5 s delayed step-down), and publishes `cstate_*` fields to `/run/nouveau/status`.
+  - Completely safe no-op on kernels without `/sys/kernel/debug/dri/*/cstate`, on Fermi GPUs (empty cstate list), and while Optimus dGPUs are runtime-suspended (`D3cold`, caching the cstate table to avoid resetting autosuspend timers).
+
+### Fixed
+- **Local `nouveau_gpu.py` Import Precedence**: Append `/usr/share/nouveau-utils` and `/usr/local/share/nouveau-utils` as fallbacks after the script's own directory in `nouveau-dynclockd.py`, `nouveau-ctrl`, and `nouveau-tui`, so local development trees and unit tests always import the in-tree `nouveau_gpu.py` rather than an older system-installed copy.
+- **Tests**: Added full unit test coverage for `cstate` parsing, `GR`/`FB` load filtering, hysteresis, `CSTATE_STEP_DOWN_DELAY`, `apply_auto_cstate()`, and config loading (`28/28` tests passing).
+
 ## [2.8.0] - 2026-12-28
 
 ### Added
