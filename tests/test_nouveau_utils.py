@@ -776,6 +776,8 @@ class TestNouveauCtrlParser(unittest.TestCase):
             orig_getmtime = os.path.getmtime
 
             def redir_path(p):
+                if p == "/run/nouveau/status":
+                    return snap_status
                 if p == "/run/nouveau/vram":
                     return snap_vram
                 if p == ctrl.PSTATE_CANDIDATES[0]:
