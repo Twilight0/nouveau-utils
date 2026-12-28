@@ -1,5 +1,5 @@
 Name:           nouveau-utils
-Version:        2.9.1
+Version:        2.9.2
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
 License:        MIT
@@ -72,6 +72,9 @@ install -Dm644 %{SOURCE8} %{buildroot}%{_udevrulesdir}/99-nouveau-recover.rules
 %{_sysconfdir}/nouveau-dynclockd.d/apps.conf.sample
 
 %changelog
+* Mon Dec 28 2026 Twilight0 <twilight0@vivaldi.net> - 2.9.2-1
+- Release v2.9.2: Add 15 s fallback refresh of DRM atomic display state in nouveau-dynclockd so RandR mode switches (e.g. 60 Hz -> 120 Hz) update display_refresh_hz and display_clock_khz.
+
 * Mon Dec 28 2026 Twilight0 <twilight0@vivaldi.net> - 2.9.1-1
 - Release v2.9.1: Bypass stale /run/nouveau snapshots (>15 s) when nouveau-dynclockd is stopped, write debugfs directly on nouveau-ctrl set when daemon is inactive (#57), and add public funding links.
 

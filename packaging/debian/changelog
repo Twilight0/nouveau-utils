@@ -1,3 +1,11 @@
+nouveau-utils (2.9.2-1) unstable; urgency=medium
+
+  * Release v2.9.2: Add 15 s fallback refresh of DRM atomic display state in
+    nouveau-dynclockd so RandR mode switches (e.g. 60 Hz -> 120 Hz via
+    qdispconfig/xrandr) update display_refresh_hz and display_clock_khz.
+
+ -- Twilight0 <twilight0@vivaldi.net>  Mon, 28 Dec 2026 13:39:00 +0200
+
 nouveau-utils (2.9.1-1) unstable; urgency=medium
 
   * Release v2.9.1: Bypass stale /run/nouveau snapshots (>15 s) when

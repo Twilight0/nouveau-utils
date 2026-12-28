@@ -1,6 +1,6 @@
 # Maintainer: Twilight0 <https://github.com/Twilight0>
 pkgname=nouveau-utils
-pkgver=2.9.1
+pkgver=2.9.2
 pkgrel=1
 pkgdesc="Userspace dynamic frequency governor, CLI management tool, and interactive TUI for Nouveau"
 arch=('any')
@@ -26,7 +26,7 @@ source=(
   "99-nouveau-recover.rules"
 )
 sha256sums=('6aca9197a65927ed7ae0874e8908d7306a6b9f7f1f92a4f122cfd6bd6340ce97'
-            'e9d7ef0c27a8de2762579319917edbec78af06f31d2ed88f411fefe33c76b4e0'
+            '2a1aba9e6734081e417adae264314d0e39fadc4916f28ef39d00a0f4e2587fe1'
             '87f698b1de37689cb3889bfae916ceaba1caca634ab6a653b1602bda613b20e4'
             '1178c6e22324772f10a3a53da256dcdc26fb7a64fe0fafa775c9d0898fb9a6ef'
             '1c62eb6215a62e598122717e07861cf684abb3a5ea6bfd60d12c71e1fa02bdda'

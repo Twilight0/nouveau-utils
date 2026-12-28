@@ -352,6 +352,15 @@ class TestGovernorLogic(unittest.TestCase):
             self.assertEqual(res, (396360, 120, True))
             self.assertEqual(state_reads, [])
 
+        # 3b. Forced refresh picks up RandR mode switches (e.g. 60 Hz -> 120 Hz)
+        state_file = os.path.join(self.tmpdir, "state")
+        with open(state_file, "w") as f:
+            f.write('crtc[0]: crtc-0\n\tactive=1\n\tmode: "1920x1080": 120 396360 1920 2000 2040 2120 1080 1083 1088 1111 0x48 0xa\n')
+        with mock.patch("glob.glob", return_value=[dpms_file]), \
+             mock.patch.object(self.dyn, "get_state_candidates", return_value=[state_file]):
+            res = self.dyn.get_active_display_info(cached_info=(148500, 60, True), force_state_read=True)
+            self.assertEqual(res, (396360, 120, True))
+
         # 4. Scoped get_monitored_app_ticks uses active_clients_path instead of scanning all /proc
         clients_file = os.path.join(self.tmpdir, "clients")
         with open(clients_file, "w") as f:

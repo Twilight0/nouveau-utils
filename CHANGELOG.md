@@ -2,6 +2,12 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.9.2] - 2026-12-28
+
+### Fixed
+- **Periodic Display Mode Refresh (`nouveau-dynclockd.py`)**: Added a low-frequency 15 s fallback refresh (`DISPLAY_STATE_REFRESH_SEC = 15.0`) when reading `debugfs/dri/*/state` so RandR refresh-rate/mode switches (such as `60 Hz → 120 Hz` via `qdispconfig`/`xrandr`, which do not emit a kernel `drm` uevent) update `display_refresh_hz` and `display_clock_khz` in `/run/nouveau/status` without reintroducing per-tick `drm_modeset_lock_all()` stalls.
+- **Tests**: Added assertion confirming forced refresh updates cached `60 Hz` display info to `120 Hz` (`28/28` tests passing).
+
 ## [2.9.1] - 2026-12-28
 
 ### Fixed

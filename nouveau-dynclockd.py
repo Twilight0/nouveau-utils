@@ -1601,6 +1601,8 @@ def main():
     last_power_check = time.monotonic()
 
     disp_info = get_active_display_info(force_state_read=True)
+    last_disp_state_read = time.monotonic()
+    DISPLAY_STATE_REFRESH_SEC = 15.0
     disp_clk, disp_ref, disp_active = disp_info
     init_idle = get_effective_idle_state(disp_info)
 
@@ -1686,8 +1688,12 @@ def main():
         # Verify PCIe config space integrity (auto-heal if link reset wiped BARs/MSI)
         check_and_heal_pcie_config()
 
-        # Track display resolution & refresh rate (re-read dri/0/state only on drm uevent or DPMS Off->On)
-        disp_info = get_active_display_info(cached_info=disp_info, force_state_read=("drm" in uevents))
+        # Track display resolution & refresh rate (re-read dri/0/state on drm uevent, DPMS Off->On,
+        # or a low-frequency 15s fallback to catch RandR mode switches that emit no DRM uevent)
+        force_disp_read = ("drm" in uevents) or ((now - last_disp_state_read) >= DISPLAY_STATE_REFRESH_SEC)
+        if force_disp_read:
+            last_disp_state_read = now
+        disp_info = get_active_display_info(cached_info=disp_info, force_state_read=force_disp_read)
         effective_idle = get_effective_idle_state(disp_info)
 
         # Track hardware interrupt rate and PPWR hardware busyness (if kernel exposes sysfs)
