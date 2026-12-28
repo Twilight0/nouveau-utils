@@ -123,7 +123,9 @@ def get_vram_candidates(card=None):
     return nouveau_gpu.card_vram_debugfs_candidates(c)
 
 
-def snapshot_matches_selected_card(card=None, snapshot_path="/run/nouveau/status"):
+def snapshot_matches_selected_card(card=None, snapshot_path="/run/nouveau/status", max_age_sec=15.0):
+    if not nouveau_gpu.is_snapshot_fresh(snapshot_path, max_age_sec=max_age_sec):
+        return False
     c = card if card is not None else get_selected_card()
     return nouveau_gpu.snapshot_matches_card(read_status_snapshot(snapshot_path), c)
 
@@ -217,7 +219,7 @@ def read_privileged_file(paths, bypass_snapshot=False):
     for p in paths:
         # Check world-readable runtime snapshot first (zero privilege, instant read)
         if not bypass_snapshot:
-            if "pstate" in p and os.path.exists("/run/nouveau/pstate"):
+            if "pstate" in p and nouveau_gpu.is_snapshot_fresh("/run/nouveau/pstate", max_age_sec=15.0):
                 try:
                     if os.path.exists("/run/nouveau/mode"):
                         mode_st = os.stat("/run/nouveau/mode")
@@ -232,7 +234,7 @@ def read_privileged_file(paths, bypass_snapshot=False):
                             return c
                 except Exception:
                     pass
-            elif "clients" in p and os.path.exists("/run/nouveau/clients"):
+            elif "clients" in p and nouveau_gpu.is_snapshot_fresh("/run/nouveau/clients", max_age_sec=15.0):
                 try:
                     with open("/run/nouveau/clients", "r") as f:
                         c = f.read().strip()
@@ -872,22 +874,28 @@ def cmd_set(args):
     res = subprocess.run(["systemctl", "is-active", "nouveau-dynclockd.service"], capture_output=True, text=True)
     daemon_active = "active" in res.stdout
 
-    # If --card targets a secondary GPU not governed by nouveau-dynclockd, write directly to its debugfs node
-    if card is not None and not snap_matches:
+    # If nouveau-dynclockd is stopped (or --card targets a secondary GPU),
+    # write directly to debugfs instead of restarting a stopped daemon.
+    if card is not None and (not daemon_active or not snap_matches):
         if target == "auto":
-            print(f"[!] {card.card} ({card.bdf}) is not the card currently governed by nouveau-dynclockd.", file=sys.stderr)
-            print(f"    To switch the daemon to this card, set CARD={card.card} in {CONFIG_PATH} and reload.", file=sys.stderr)
-            sys.exit(1)
-        if target not in ("03", "07", "08", "0a", "0f", "10", "AC"):
-            print(f"[!] Invalid state '{target}'. Valid states: 03 (idle), 07 (2D desktop), 0f (3D performance), 10 (OC), auto", file=sys.stderr)
-            sys.exit(1)
-        written = _write_card_pstate_direct(card, target)
-        if not written:
-            print(f"[!] Failed to write P-State '{target}' to debugfs for {card.card} ({card.bdf}).", file=sys.stderr)
-            sys.exit(1)
-        print(f"[✓] Wrote P-State '{target}' directly to {written} ({card.card} / {card.bdf}).")
-        cmd_status(args)
-        return
+            if not daemon_active:
+                pass
+            else:
+                print(f"[!] {card.card} ({card.bdf}) is not the card currently governed by nouveau-dynclockd.", file=sys.stderr)
+                print(f"    To switch the daemon to this card, set CARD={card.card} in {CONFIG_PATH} and reload.", file=sys.stderr)
+                sys.exit(1)
+        else:
+            if target not in ("03", "07", "08", "0a", "0f", "10", "AC"):
+                print(f"[!] Invalid state '{target}'. Valid states: 03 (idle), 07 (2D desktop), 0f (3D performance), 10 (OC), auto", file=sys.stderr)
+                sys.exit(1)
+            written = _write_card_pstate_direct(card, target)
+            if not written:
+                print(f"[!] Failed to write P-State '{target}' to debugfs for {card.card} ({card.bdf}).", file=sys.stderr)
+                sys.exit(1)
+            print(f"[✓] Wrote P-State '{target}' directly to {written} ({card.card} / {card.bdf}).")
+            args._bypass_snapshot = True
+            cmd_status(args)
+            return
 
     if target == "auto":
         print("[*] Setting dynamic governor mode to AUTO...")

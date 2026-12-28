@@ -1168,6 +1168,16 @@ class TestCardDiscoveryAndSelector(unittest.TestCase):
         # Legacy snapshot without card/pci_bdf still matches
         self.assertTrue(self.ng.snapshot_matches_card({"mode": "auto"}, cards[1]))
 
+        # Stale snapshot detection (e.g. nouveau-dynclockd stopped, #57)
+        snap_file = os.path.join(self.tmpdir, "status")
+        with open(snap_file, "w") as f:
+            f.write("card=card0\npci_bdf=0000:01:00.0\n")
+        self.assertTrue(self.ng.is_snapshot_fresh(snap_file, max_age_sec=15.0))
+        old_ts = os.path.getmtime(snap_file) - 60.0
+        os.utime(snap_file, (old_ts, old_ts))
+        self.assertFalse(self.ng.is_snapshot_fresh(snap_file, max_age_sec=15.0))
+        self.assertFalse(self.ng.is_snapshot_fresh(os.path.join(self.tmpdir, "missing"), max_age_sec=15.0))
+
     def test_d3cold_suspended_card_skips_lspci_and_pcie_link(self):
         """D3cold-suspended Optimus dGPU must resolve name via pci.ids without spawning lspci or reading PCIe link."""
         pci_dev = self._make_card("card1", "0000:01:00.0", "nouveau", "0x10de", "0x1050", runtime_status="suspended")

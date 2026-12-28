@@ -8,6 +8,7 @@ import glob
 import os
 import re
 import subprocess
+import time
 
 CONFIG_PATH = "/etc/nouveau-dynclockd.conf"
 SNAPSHOT_DIR = "/run/nouveau"
@@ -642,6 +643,14 @@ def read_card_pcie_link(card):
         )
         return cur_str, max_str
     return None, None
+
+
+def is_snapshot_fresh(snapshot_path="/run/nouveau/status", max_age_sec=15.0):
+    """Returns True if the daemon snapshot exists and was updated within max_age_sec."""
+    try:
+        return (time.time() - os.path.getmtime(snapshot_path)) < max_age_sec
+    except OSError:
+        return False
 
 
 def snapshot_matches_card(status_dict, card):

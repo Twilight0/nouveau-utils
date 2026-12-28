@@ -78,7 +78,9 @@ def get_vram_candidates(card=None):
     return nouveau_gpu.card_vram_debugfs_candidates(c)
 
 
-def snapshot_matches_card(card=None):
+def snapshot_matches_card(card=None, max_age_sec=15.0):
+    if not nouveau_gpu.is_snapshot_fresh(STATUS_SNAPSHOT, max_age_sec=max_age_sec):
+        return False
     c = card if card is not None else get_active_card()
     return nouveau_gpu.snapshot_matches_card(nouveau_gpu.read_status_snapshot(STATUS_SNAPSHOT), c)
 
