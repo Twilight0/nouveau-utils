@@ -1,5 +1,5 @@
 Name:           nouveau-utils
-Version:        2.9.0
+Version:        2.9.1
 Release:        1%{?dist}
 Summary:        Userspace dynamic governor, CLI, and TUI for Nouveau
 License:        MIT
@@ -72,6 +72,9 @@ install -Dm644 %{SOURCE8} %{buildroot}%{_udevrulesdir}/99-nouveau-recover.rules
 %{_sysconfdir}/nouveau-dynclockd.d/apps.conf.sample
 
 %changelog
+* Mon Dec 28 2026 Twilight0 <twilight0@vivaldi.net> - 2.9.1-1
+- Release v2.9.1: Bypass stale /run/nouveau snapshots (>15 s) when nouveau-dynclockd is stopped, write debugfs directly on nouveau-ctrl set when daemon is inactive (#57), and add public funding links.
+
 * Mon Dec 28 2026 Twilight0 <twilight0@vivaldi.net> - 2.9.0-1
 - Release v2.9.0: Load-based C-State selection within active P-State (CSTATE_AUTO, GR/FB load mapping, hysteresis, step-down delay, D3cold-safe caching; based on patch by Youssef3mk) and local nouveau_gpu.py sys.path precedence fix.
 

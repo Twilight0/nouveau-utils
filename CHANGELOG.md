@@ -2,6 +2,16 @@
 
 All notable changes to `nouveau-utils` are documented in this file.
 
+## [2.9.1] - 2026-12-28
+
+### Fixed
+- **Stale `/run/nouveau` Snapshot Bypass (`nouveau_gpu.py`, `nouveau-ctrl`, `nouveau-tui`)**: Added `is_snapshot_fresh(snapshot_path="/run/nouveau/status", max_age_sec=15.0)` so `nouveau-ctrl` and `nouveau-tui` ignore stale `/run/nouveau/{status,pstate,clients}` snapshots older than 15 seconds and fall through to live debugfs/sysfs when `nouveau-dynclockd` is stopped (`#57`).
+- **Direct Debugfs `set` When Daemon Is Stopped (`nouveau-ctrl`)**: `nouveau-ctrl set <pstate>` now writes directly to debugfs when `nouveau-dynclockd` is inactive instead of auto-restarting the daemon (which previously reverted manual pstate locks back to `324 MHz` after ~8 seconds, `#57`).
+- **Tests**: Added unit test coverage for `is_snapshot_fresh()` (`28/28` tests passing).
+
+### Documentation
+- Added public funding links (`.github/FUNDING.yml` and `README.md` `## Support` section).
+
 ## [2.9.0] - 2026-12-28
 
 ### Added
