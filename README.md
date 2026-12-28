@@ -132,6 +132,24 @@ Set these in `/etc/modprobe.d/nouveau.conf` (or `/usr/lib/modprobe.d/nouveau.con
 
 ---
 
+## Support
+
+This project is free and open-source software, maintained by Twilight0.
+It is provided free of charge; no physical goods, paid support, priority
+service, or other benefits are sold.
+
+If the project helps keep your older NVIDIA GPU useful on a modern Linux
+system, you can voluntarily sponsor its maintenance through
+[GitHub Sponsors](https://github.com/sponsors/Twilight0) or
+[Open Collective](https://opencollective.com/nouveau-dkms).
+Sponsorship supports maintainer time, hardware testing, documentation, and
+releases. It does not purchase software, support, or priority treatment.
+
+Questions and problem reports are welcome through GitHub Issues and
+Discussions. Monthly sponsorships can be cancelled at any time.
+
+---
+
 ## License
 
 MIT
